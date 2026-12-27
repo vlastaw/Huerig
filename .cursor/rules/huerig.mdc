@@ -1,0 +1,12 @@
+---
+description: Rozsah Huerigu, hotové etapy 1–7 a zákaz začínat DDC sám
+alwaysApply: true
+---
+
+# Huerig
+
+Přečti `AGENTS.md`. Windows utilita v Rustu: přiřadit ICC, nahrát `vcgt` do GDI rampy, později to hlídat. Bez měření, bez Argyllu, bez `dispwin`. UI česky. Crate `huerig`.
+
+Etapy 1–7 jsou hotové (`src/icc.rs`, `src/displays.rs`, `src/wcs.rs`, `src/watch.rs`, `src/choice.rs`, tray). Etapu 8 (DDC) nezačínej, dokud o to uživatel neřekne. Každý displej má vlastní profil: výchozí je přiřazení Windows, ruční volba je v `%APPDATA%\Huerig\displays.txt` a sama profil nepřiřadí. Rampu v periodě zapisuj jen při neshodě s `vcgt` toho displeje a jen když neběží výjimka. Vizuální test drží testovací rampu, dokud ho uživatel nevypne; hlídání ten displej do té doby vynechá. Při Ukončit vrať `vcgt`. WCS z traye jen krátkým procesem a v periodě ho nezapisuj. Každá etapa má skončit spustitelným `d:\Dev\huerig\target\debug\huerig.exe` (`CARGO_TARGET_DIR` nastav na `d:\Dev\huerig\target`).
+
+ICC se znovu neserializuje. Parser čte jen `desc`, tabulkové `vcgt` a profile ID. Referenci `d:\Dev\displaycal-py3` otevírej jen kvůli konkrétní funkci. `craft-libs` jako závislost nepřidávej.
