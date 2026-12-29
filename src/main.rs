@@ -13,7 +13,7 @@ mod ui;
 mod watch;
 mod wcs;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::Duration;
@@ -115,6 +115,7 @@ struct Runtime {
     open_window: bool,
     quit: bool,
     visual_tests: HashMap<String, displays::VisualTest>,
+    eight_bit_kept: HashSet<String>,
     watch_block: Option<String>,
     settings: locale::Settings,
     settings_open: bool,
@@ -182,6 +183,7 @@ impl Runtime {
             open_window: false,
             quit: false,
             visual_tests: HashMap::new(),
+            eight_bit_kept: HashSet::new(),
             watch_block: None,
             settings: locale::load_settings(),
             settings_open: false,
@@ -707,9 +709,12 @@ impl Runtime {
             let Some(gdi) = self.gdi_for(&key) else {
                 continue;
             };
-            if let Some(info) = self.profile_for(&key) {
-                let _ = displays::apply_ramp_once(&gdi, &info.vcgt);
-            }
+            let Some(vcgt) = self.profile_for(&key).map(|info| info.vcgt.clone()) else {
+                continue;
+            };
+            self.eight_bit_kept.remove(&key);
+            let _ = displays::apply_ramp_once(&gdi, &vcgt);
+            self.note_eight_bit(&key, &gdi, &vcgt);
         }
         self.visual_tests.clear();
     }
@@ -760,8 +765,12 @@ impl Runtime {
                 };
                 if self.visual_tests.contains_key(&device_key) {
                     self.visual_tests.remove(&device_key);
+                    self.eight_bit_kept.remove(&device_key);
                     return match displays::apply_ramp_once(&gdi, &vcgt) {
-                        Ok(_) => note(&gdi, "", false),
+                        Ok(_) => {
+                            self.note_eight_bit(&device_key, &gdi, &vcgt);
+                            note(&gdi, "", false)
+                        }
                         Err(error) => note(&gdi, &error, true),
                     };
                 }
@@ -775,12 +784,16 @@ impl Runtime {
             }
             Job::Ramp { gdi, device_key } => {
                 self.visual_tests.remove(&device_key);
-                match self.profile_for(&device_key) {
-                    Some(info) => match displays::apply_ramp_once(&gdi, &info.vcgt) {
-                        Ok(write) => note(&gdi, write.label(), false),
-                        Err(error) => note(&gdi, &error, true),
-                    },
-                    None => note(&gdi, "The profile for this display is not loaded.", true),
+                self.eight_bit_kept.remove(&device_key);
+                let Some(vcgt) = self.profile_for(&device_key).map(|info| info.vcgt.clone()) else {
+                    return note(&gdi, "The profile for this display is not loaded.", true);
+                };
+                match displays::apply_ramp_once(&gdi, &vcgt) {
+                    Ok(write) => {
+                        self.note_eight_bit(&device_key, &gdi, &vcgt);
+                        note(&gdi, write.label(), false)
+                    }
+                    Err(error) => note(&gdi, &error, true),
                 }
             }
             Job::Assign { gdi, device_key } => {
@@ -791,9 +804,14 @@ impl Runtime {
                 match report {
                     Ok(wcs::Report::Association(Association::Same { .. })) => {
                         self.visual_tests.remove(&device_key);
-                        let ramp = match self.profile_for(&device_key) {
-                            Some(info) => match displays::apply_ramp_once(&gdi, &info.vcgt) {
-                                Ok(write) => write.label().to_string(),
+                        self.eight_bit_kept.remove(&device_key);
+                        let ramp = match self.profile_for(&device_key).map(|info| info.vcgt.clone())
+                        {
+                            Some(vcgt) => match displays::apply_ramp_once(&gdi, &vcgt) {
+                                Ok(write) => {
+                                    self.note_eight_bit(&device_key, &gdi, &vcgt);
+                                    write.label().to_string()
+                                }
                                 Err(error) => error,
                             },
                             None => "The profile for this display is not loaded.".to_string(),
@@ -865,13 +883,31 @@ impl Runtime {
                         }
                         continue;
                     }
-                    let Some(info) = self.profile_for(&display.device_key) else {
+                    let Some(vcgt) = self
+                        .profile_for(&display.device_key)
+                        .map(|info| info.vcgt.clone())
+                    else {
                         continue;
                     };
                     watched += 1;
-                    match displays::apply_ramp_once(&display.gdi_device, &info.vcgt) {
-                        Ok(displays::RampWrite::Written) => wrote += 1,
-                        Ok(displays::RampWrite::Already) => {}
+                    let key = display.device_key.clone();
+                    let gdi = display.gdi_device.clone();
+                    if self.eight_bit_kept.contains(&key)
+                        && matches!(
+                            displays::loaded_ramp(&gdi, &vcgt),
+                            Ok(RampVerdict::MatchQuantized { .. })
+                        )
+                    {
+                        continue;
+                    }
+                    match displays::apply_ramp_once(&gdi, &vcgt) {
+                        Ok(displays::RampWrite::Written) => {
+                            wrote += 1;
+                            self.note_eight_bit(&key, &gdi, &vcgt);
+                        }
+                        Ok(displays::RampWrite::Already) => {
+                            self.eight_bit_kept.remove(&key);
+                        }
                         Err(message) => error = Some(message),
                     }
                 }
@@ -891,6 +927,18 @@ impl Runtime {
         let status_displays = self.status_displays();
         self.watch =
             watch::status_line(&blocked, &status_displays, wrote, watched, error.as_deref());
+    }
+
+    fn note_eight_bit(&mut self, device_key: &str, gdi: &str, vcgt: &icc::Vcgt) {
+        match displays::loaded_ramp(gdi, vcgt) {
+            Ok(RampVerdict::MatchQuantized { .. }) => {
+                self.eight_bit_kept.insert(device_key.to_string());
+            }
+            Ok(RampVerdict::Match) | Ok(RampVerdict::Mismatch { .. }) => {
+                self.eight_bit_kept.remove(device_key);
+            }
+            _ => {}
+        }
     }
 
     fn status_displays(&self) -> Vec<watch::StatusDisplay> {

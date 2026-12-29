@@ -202,9 +202,20 @@ pub fn expected_ramp(vcgt: &Vcgt) -> Result<[[u16; RAMP_LEN]; 3], String> {
     Ok(ramp)
 }
 
-/// Exact match and 8-bit rounding are the same curve. Only a real mismatch is written.
+/// A real mismatch and an 8-bit rounding both get one write of the full curve.
 pub fn ramp_needs_write(verdict: &RampVerdict) -> bool {
-    matches!(verdict, RampVerdict::Mismatch { .. })
+    matches!(
+        verdict,
+        RampVerdict::Mismatch { .. } | RampVerdict::MatchQuantized { .. }
+    )
+}
+
+/// After a write, an exact curve and an 8-bit curve that the driver kept are both success.
+pub fn ramp_held(verdict: &RampVerdict) -> bool {
+    matches!(
+        verdict,
+        RampVerdict::Match | RampVerdict::MatchQuantized { .. }
+    )
 }
 
 pub fn compare_ramp(expected: &[[u16; RAMP_LEN]; 3], actual: &[[u16; RAMP_LEN]; 3]) -> RampVerdict {
@@ -429,7 +440,7 @@ pub fn linear_ramp() -> [[u16; RAMP_LEN]; 3] {
     ramp
 }
 
-/// Write `vcgt` once when the current ramp is not that curve, then read it back.
+/// Write `vcgt` once when the current ramp is not the full curve, then read it back.
 pub fn apply_ramp_once(gdi_device: &str, vcgt: &Vcgt) -> Result<RampWrite, String> {
     let expected = expected_ramp(vcgt)?;
     apply_curve(
@@ -545,10 +556,17 @@ fn apply_curve(
     write_ramp(gdi_device, expected)?;
     let after = read_ramp(gdi_device)?;
     let verdict = compare_ramp(expected, &after);
-    if ramp_needs_write(&verdict) {
+    if !ramp_held(&verdict) {
         return Err(still_wrong.to_string());
     }
     Ok(RampWrite::Written)
+}
+
+/// Read the current ramp and compare it with `vcgt`, without writing.
+pub fn loaded_ramp(gdi_device: &str, vcgt: &Vcgt) -> Result<RampVerdict, String> {
+    let expected = expected_ramp(vcgt)?;
+    let actual = read_ramp(gdi_device)?;
+    Ok(compare_ramp(&expected, &actual))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1113,18 +1131,22 @@ mod tests {
     }
 
     #[test]
-    fn eight_bit_rounding_does_not_need_a_write() {
+    fn eight_bit_rounding_gets_one_full_write() {
         let mut ramp = [[0u16; RAMP_LEN]; 3];
         ramp[0][1] = 100;
         let verdict = compare_ramp(&ramp, &ramp);
         assert!(!ramp_needs_write(&verdict));
+        assert!(ramp_held(&verdict));
         let mut actual = ramp;
         actual[0][1] = round_to_byte_ramp(100);
         let quantized = compare_ramp(&ramp, &actual);
         assert!(matches!(quantized, RampVerdict::MatchQuantized { .. }));
-        assert!(!ramp_needs_write(&quantized));
+        assert!(ramp_needs_write(&quantized));
+        assert!(ramp_held(&quantized));
         actual[0][1] = 400;
-        assert!(ramp_needs_write(&compare_ramp(&ramp, &actual)));
+        let mismatch = compare_ramp(&ramp, &actual);
+        assert!(ramp_needs_write(&mismatch));
+        assert!(!ramp_held(&mismatch));
     }
 
     #[test]

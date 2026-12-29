@@ -22,7 +22,7 @@ How to format replies. The reader works in a terminal and finds dense walls of t
 
 <!-- agents-md:begin id=overview -->
 ## Overview
-Huerig is a Windows display utility in Rust, crate `huerig`. It assigns ICC profiles, loads `vcgt` into the GDI ramp, and watches that ramp. No measurement, no Argyll, no `dispwin`. Work proceeds in stages; do not start the next stage until he asks. Stage 8, DDC sliders, does not start on its own.
+Huerig is a Windows display utility in Rust, crate `huerig`. It assigns ICC profiles, loads `vcgt` into the GDI ramp, and watches that ramp. No measurement, no Argyll, no `dispwin`. Work proceeds in stages; do not start the next stage until he asks. Stage 8, DDC sliders, does not start on its own. Stage 9, the calibration graph and the comparison of the calibration-time record with sRGB, Adobe RGB, and Display P3, comes after DDC and also does not start on its own.
 <!-- agents-md:end id=overview -->
 
 <!-- agents-md:begin id=commands -->
@@ -82,7 +82,7 @@ Default branch `master`. The first commit message is a short English sentence. C
 - Tray hover sits above the taskbar. When the icon is in the overflow flyout, sit above that flyout (`TopLevelWindowForOverflowXamlIsland` on Windows 11, `NotifyIconOverflowWindow` on older Windows). Otherwise the popup covers the icon.
 - The tray right-click menu is modal. Hide the hover as soon as a mouse button goes down on the icon, before that menu opens. Otherwise the popup stays until the menu closes.
 - Ask WCS only in the short child process. Those calls leak handles.
-- Write the ramp only on mismatch, including 8-bit rounding. A running visual test holds the test ramp; watch re-applies that ramp until the test ends.
+- An 8-bit ramp match gets one write of the full `vcgt` curve. Keep the 8-bit status only when the driver still returns the rounded curve, and do not rewrite it on every watch tick. A running visual test holds the test ramp; watch re-applies that ramp until the test ends.
 - Snapshot tests need `-- --test-threads=1`. A sandbox `cargo test` can move `CARGO_TARGET_DIR` away from `d:\Dev\huerig\target`.
 - `cargo test` snapshot updates need `UPDATE_SNAPSHOTS=1`. Leave that unset for a normal run.
 <!-- agents-md:end id=gotchas -->
@@ -97,13 +97,13 @@ No `.env` file. User settings live in `%APPDATA%\Huerig\settings.json` and are n
 The most important section. Keep it current.
 
 - ✅ **Always**: read the live code before changing it; build with `CARGO_TARGET_DIR=d:\Dev\huerig\target`; run `cargo test -- --test-threads=1`; put window text through `locale`.
-- ⚠️ **Ask first**: adding a dependency; starting stage 8 DDC; changing the `settings.json` schema; stopping a running `huerig.exe`.
+- ⚠️ **Ask first**: adding a dependency; starting stage 8 DDC; starting stage 9 curves and colour-space comparison; changing the `settings.json` schema; stopping a running `huerig.exe`.
 - 🚫 **Never**: Argyll or `dispwin`; measurement; reading old TXT config; adding `craft-libs`; opening the window during a build session; committing unless asked.
 <!-- agents-md:end id=boundaries -->
 
 ## Notes
 <!-- Human-owned. Anything you write here is never touched by re-runs of agents-md. -->
-- Next stage starts only when the maintainer asks. Stage 8 is DDC sliders (`dxva2`).
+- Next stage starts only when the maintainer asks. Stage 8 is DDC sliders (`dxva2`). Stage 9 is the calibration graph and the comparison of the calibration-time record with sRGB, Adobe RGB, and Display P3.
 
 ---
 <!-- Generated and maintained by agents-md (https://github.com/eugeniughelbur/agents-md).
