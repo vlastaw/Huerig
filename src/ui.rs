@@ -59,7 +59,41 @@ pub struct WindowView<'a> {
     pub run_at_startup_draft: &'a mut bool,
     pub tray_mode_draft: &'a mut locale::TrayMode,
     pub tray_icons_draft: &'a mut HashMap<String, bool>,
+    pub watch_seconds_draft: &'a mut String,
     pub identify: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusTone {
+    Good,
+    Warn,
+    Bad,
+}
+
+impl StatusTone {
+    pub fn text_rgb(self) -> [u8; 3] {
+        match self {
+            Self::Good => [80, 170, 110],
+            Self::Warn => [220, 170, 70],
+            Self::Bad => [220, 80, 70],
+        }
+    }
+
+    pub fn fill_rgb(self) -> [u8; 3] {
+        match self {
+            Self::Good => [36, 64, 46],
+            Self::Warn => [72, 58, 28],
+            Self::Bad => [72, 36, 34],
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct TrayFact {
+    pub name: String,
+    pub mode: String,
+    pub status: String,
+    pub tone: StatusTone,
 }
 
 /// What the user asked for. The app turns this into a real job.
@@ -273,7 +307,11 @@ fn show_display(
                         action = Some(WindowAction::Identify);
                     }
                 });
-                ui.label(mode_line(listed, display.status.advanced_color, lang));
+                ui.label(mode_line(
+                    listed,
+                    display.status.advanced_color,
+                    lang,
+                ));
 
                 let (profile_text, profile_color, profile_icon) = profile_status(display, lang);
                 ui.label(locale::text(lang, "Calibration"));
@@ -519,14 +557,10 @@ fn show_display(
 }
 
 fn draw_calibration(ui: &mut egui::Ui, display: &BoundDisplay, lang: Lang) {
+    let (status, _) = calibration_status(display, None, lang);
     match &display.status.ramp {
         RampVerdict::Match => {
-            status_value(
-                ui,
-                icons::CHECK_CIRCLE.fill(),
-                Some(GOOD),
-                locale::text(lang, "Matches profile."),
-            );
+            status_value(ui, icons::CHECK_CIRCLE.fill(), Some(GOOD), &status);
         }
         RampVerdict::MatchQuantized { .. } => {
             egui::Frame::new()
@@ -534,12 +568,7 @@ fn draw_calibration(ui: &mut egui::Ui, display: &BoundDisplay, lang: Lang) {
                 .inner_margin(8)
                 .corner_radius(4)
                 .show(ui, |ui| {
-                    status_value(
-                        ui,
-                        icons::CHECK_CIRCLE.fill(),
-                        Some(GOOD),
-                        locale::text(lang, "Matches profile after 8-bit rounding."),
-                    );
+                    status_value(ui, icons::CHECK_CIRCLE.fill(), Some(GOOD), &status);
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(locale::text(
@@ -554,23 +583,13 @@ fn draw_calibration(ui: &mut egui::Ui, display: &BoundDisplay, lang: Lang) {
                 });
         }
         RampVerdict::Mismatch { .. } => {
-            status_value(
-                ui,
-                icons::WARNING.fill(),
-                Some(BAD),
-                locale::text(lang, "Does not match profile!"),
-            );
+            status_value(ui, icons::WARNING.fill(), Some(BAD), &status);
         }
-        RampVerdict::Unreadable(error) => {
-            status_value(
-                ui,
-                icons::WARNING.fill(),
-                Some(BAD),
-                &locale::say(lang, error),
-            );
+        RampVerdict::Unreadable(_) => {
+            status_value(ui, icons::WARNING.fill(), Some(BAD), &status);
         }
-        RampVerdict::Skipped(reason) => {
-            status_value(ui, icons::INFO.regular(), None, &locale::say(lang, reason));
+        RampVerdict::Skipped(_) => {
+            status_value(ui, icons::INFO.regular(), None, &status);
         }
     }
 }
@@ -623,9 +642,72 @@ fn mode_label(color: AdvancedColor, lang: Lang) -> &'static str {
     }
 }
 
-fn mode_line(listed: &displays::ListedDisplay, color: AdvancedColor, lang: Lang) -> String {
+pub fn display_title(listed: &displays::ListedDisplay, names: &HashMap<String, String>) -> String {
+    names
+        .get(&listed.device_key)
+        .map(String::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&listed.name)
+        .to_string()
+}
+
+pub fn tray_fact(
+    display: &BoundDisplay,
+    names: &HashMap<String, String>,
+    visual_test: Option<displays::VisualTest>,
+    lang: Lang,
+) -> TrayFact {
+    let listed = &display.status.listed;
+    let (status, tone) = calibration_status(display, visual_test, lang);
+    TrayFact {
+        name: display_title(listed, names),
+        mode: mode_line(listed, display.status.advanced_color, lang),
+        status,
+        tone,
+    }
+}
+
+pub fn calibration_status(
+    display: &BoundDisplay,
+    visual_test: Option<displays::VisualTest>,
+    lang: Lang,
+) -> (String, StatusTone) {
+    if let Some(test) = visual_test {
+        return (locale::say(lang, test.running_label()), StatusTone::Bad);
+    }
+    match &display.status.ramp {
+        RampVerdict::Match => (
+            locale::text(lang, "Matches profile.").to_string(),
+            StatusTone::Good,
+        ),
+        RampVerdict::MatchQuantized { .. } => (
+            locale::text(lang, "Matches profile after 8-bit rounding.").to_string(),
+            StatusTone::Good,
+        ),
+        RampVerdict::Mismatch { .. } => (
+            locale::text(lang, "Does not match profile!").to_string(),
+            StatusTone::Bad,
+        ),
+        RampVerdict::Unreadable(error) => (locale::say(lang, error), StatusTone::Bad),
+        RampVerdict::Skipped(reason) => (locale::say(lang, reason), StatusTone::Warn),
+    }
+}
+
+pub fn mode_line(listed: &displays::ListedDisplay, color: AdvancedColor, lang: Lang) -> String {
     let mut parts = vec![
-        format!("{}×{}\u{a0}px", listed.width, listed.height),
+        format!(
+            "{}×{}\u{a0}px",
+            if listed.mode_width > 0 {
+                listed.mode_width
+            } else {
+                listed.width
+            },
+            if listed.mode_height > 0 {
+                listed.mode_height
+            } else {
+                listed.height
+            }
+        ),
         mode_label(color, lang).to_string(),
     ];
     if listed.bits_per_channel > 0 {
@@ -820,8 +902,7 @@ fn show_details(ui: &mut egui::Ui, display: &BoundDisplay, lang: Lang) {
 
 fn draw_settings(ctx: &egui::Context, view: &mut WindowView<'_>) -> Option<WindowAction> {
     let lang = view.lang;
-    let mut action = None;
-    let mut cancel = false;
+    let mut painted = None;
     ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of("huerig-settings"),
         egui::ViewportBuilder::default()
@@ -829,50 +910,53 @@ fn draw_settings(ctx: &egui::Context, view: &mut WindowView<'_>) -> Option<Windo
             .with_inner_size([560.0, 960.0])
             .with_min_inner_size([420.0, 420.0]),
         |ui, _class| {
-            if ui.input(|input| input.viewport().close_requested()) {
-                cancel = true;
-            }
-            egui::Panel::bottom("settings-actions")
-                .frame(
-                    egui::Frame::side_top_panel(ui.style())
-                        .inner_margin(egui::Margin::symmetric(12, 12)),
-                )
-                .show(ui, |ui| {
-                    ui.add_space(4.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), 32.0),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new((
-                                        icons::CHECK.regular(),
-                                        locale::text(lang, "Save"),
-                                    ))
-                                    .fill(ACCENT)
-                                    .min_size(egui::vec2(96.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                action = Some(WindowAction::SaveSettings);
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new((
-                                        icons::X.regular(),
-                                        locale::text(lang, "Cancel"),
-                                    ))
-                                    .min_size(egui::vec2(96.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                cancel = true;
-                            }
-                        },
-                    );
-                    ui.add_space(4.0);
-                });
-            egui::CentralPanel::default().show(ui, |ui| {
+            painted = paint_settings(ui, view);
+        },
+    );
+    painted
+}
+
+pub fn paint_settings(ui: &mut egui::Ui, view: &mut WindowView<'_>) -> Option<WindowAction> {
+    let lang = view.lang;
+    let mut action = None;
+    let mut cancel = false;
+    if ui.input(|input| input.viewport().close_requested()) {
+        cancel = true;
+    }
+    egui::Panel::bottom("settings-actions")
+        .frame(
+            egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(12, 12)),
+        )
+        .show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 32.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new((icons::CHECK.regular(), locale::text(lang, "Save")))
+                                .fill(ACCENT)
+                                .min_size(egui::vec2(96.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        action = Some(WindowAction::SaveSettings);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new((icons::X.regular(), locale::text(lang, "Cancel")))
+                                .min_size(egui::vec2(96.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                },
+            );
+            ui.add_space(4.0);
+        });
+    egui::CentralPanel::default().show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -909,6 +993,17 @@ fn draw_settings(ctx: &egui::Context, view: &mut WindowView<'_>) -> Option<Windo
                             view.run_at_startup_draft,
                             locale::text(lang, "Run on Windows startup"),
                         );
+
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(12.0);
+                        let interval_label =
+                            ui.label(locale::text(lang, "Calibration check interval (seconds)"));
+                        ui.add(
+                            egui::TextEdit::singleline(view.watch_seconds_draft)
+                                .desired_width(80.0),
+                        )
+                        .labelled_by(interval_label.id);
 
                         ui.add_space(16.0);
                         ui.separator();
@@ -1065,8 +1160,6 @@ fn draw_settings(ctx: &egui::Context, view: &mut WindowView<'_>) -> Option<Windo
                         }
                     });
             });
-        },
-    );
     if cancel {
         Some(WindowAction::CancelSettings)
     } else {
@@ -1180,6 +1273,8 @@ mod tests {
                     top: 0,
                     width: 3840,
                     height: 2160,
+                    mode_width: 3840,
+                    mode_height: 2160,
                     bits_per_channel: 8,
                     refresh_hz: 60,
                 },
@@ -1215,6 +1310,7 @@ mod tests {
         run_at_startup_draft: bool,
         tray_mode_draft: locale::TrayMode,
         tray_icons_draft: HashMap<String, bool>,
+        watch_seconds_draft: String,
         identify: bool,
     }
 
@@ -1265,6 +1361,7 @@ mod tests {
                 run_at_startup_draft: false,
                 tray_mode_draft: locale::TrayMode::Single,
                 tray_icons_draft: HashMap::new(),
+                watch_seconds_draft: "5".to_string(),
                 identify: false,
             }
         }
@@ -1319,6 +1416,7 @@ mod tests {
                             run_at_startup_draft: &mut picture.run_at_startup_draft,
                             tray_mode_draft: &mut picture.tray_mode_draft,
                             tray_icons_draft: &mut picture.tray_icons_draft,
+                            watch_seconds_draft: &mut picture.watch_seconds_draft,
                             identify: picture.identify,
                         };
                         draw_window_fitted(ui, &mut view).0
@@ -1419,6 +1517,7 @@ mod tests {
         harness.run();
         harness.get_by_label_contains("Add default processes");
         harness.get_by_label_contains("Run on Windows startup");
+        harness.get_by_label_contains("Calibration check interval (seconds)");
         harness.get_by_label_contains("Single status bar icon");
         harness.get_by_label_contains("Save");
         harness.get_by_label_contains("Cancel");

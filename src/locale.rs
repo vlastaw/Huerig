@@ -64,10 +64,16 @@ pub struct Settings {
     pub tray_mode: TrayMode,
     #[serde(default)]
     pub tray_icons: HashMap<String, bool>,
+    #[serde(default = "default_watch_seconds")]
+    pub watch_seconds: u64,
 }
 
 fn default_language() -> String {
     "en".to_string()
+}
+
+fn default_watch_seconds() -> u64 {
+    5
 }
 
 impl Settings {
@@ -88,11 +94,20 @@ impl Settings {
             run_at_startup: false,
             tray_mode: TrayMode::Single,
             tray_icons: HashMap::new(),
+            watch_seconds: default_watch_seconds(),
         }
     }
 
     pub fn tray_icon_on(&self, device_key: &str) -> bool {
         self.tray_icons.get(device_key).copied().unwrap_or(true)
+    }
+
+    pub fn watch_seconds(&self) -> u64 {
+        if self.watch_seconds == 0 {
+            default_watch_seconds()
+        } else {
+            self.watch_seconds
+        }
     }
 }
 
@@ -247,7 +262,9 @@ pub fn text(lang: Lang, english: &str) -> &str {
         "Save" => "Uložit",
         "Cancel" => "Zrušit",
         "Open Huerig" => "Otevřít Huerig",
+        "Open Windows display config" => "Otevřít nastavení obrazovky Windows",
         "Quit" => "Ukončit",
+        "Calibration check interval (seconds)" => "Interval kontroly kalibrace (vteřiny)",
         "Run on Windows startup" => "Spouštět po startu Windows",
         "Single status bar icon" => "Jedna ikona v oznamovací oblasti",
         "Per-display status bar icons" => "Ikona pro každý displej",
@@ -516,10 +533,12 @@ mod tests {
         assert_eq!(Settings::first_run().lang(), Lang::En);
         assert!(!Settings::first_run().run_at_startup);
         assert_eq!(Settings::first_run().tray_mode, TrayMode::Single);
+        assert_eq!(Settings::first_run().watch_seconds(), 5);
         assert!(Settings::first_run().tray_icon_on("DISPLAY\\GSM\\0002"));
         let loaded = parse_settings(r#"{"language":"en"}"#).expect("defaults");
         assert!(!loaded.run_at_startup);
         assert_eq!(loaded.tray_mode, TrayMode::Single);
+        assert_eq!(loaded.watch_seconds(), 5);
         assert_eq!(text(Lang::Cs, "Settings"), "Nastavení");
         assert_eq!(text(Lang::En, "Settings"), "Settings");
         assert!(

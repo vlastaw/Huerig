@@ -45,6 +45,10 @@ pub struct ListedDisplay {
     pub top: i32,
     pub width: i32,
     pub height: i32,
+    /// Current mode width in pixels. 0 when the mode query failed.
+    pub mode_width: i32,
+    /// Current mode height in pixels. 0 when the mode query failed.
+    pub mode_height: i32,
     /// Bits in one colour channel, from the advanced-colour query. 0 when unknown.
     pub bits_per_channel: u32,
     /// Current refresh rate in Hz. 0 when unknown.
@@ -270,7 +274,8 @@ pub fn list_displays() -> Result<Vec<ListedDisplay>, String> {
             })
             .unwrap_or_else(|| monitor.gdi_device.clone());
         let device_key = active.map(|device| device.key.clone()).unwrap_or_default();
-        let (bits_per_channel, refresh_hz) = current_mode(&monitor.gdi_device);
+        let (bits_per_channel, refresh_hz, mode_width, mode_height) =
+            current_mode(&monitor.gdi_device);
         listed.push(ListedDisplay {
             name,
             gdi_device: monitor.gdi_device,
@@ -280,6 +285,8 @@ pub fn list_displays() -> Result<Vec<ListedDisplay>, String> {
             top: monitor.top,
             width: monitor.width,
             height: monitor.height,
+            mode_width,
+            mode_height,
             bits_per_channel,
             refresh_hz,
         });
@@ -627,7 +634,7 @@ pub(crate) fn point_count(lang: crate::locale::Lang, count: u16) -> String {
 }
 
 /// Colour depth and refresh rate of the current mode. Zero means the query failed.
-fn current_mode(gdi_device: &str) -> (u32, u32) {
+fn current_mode(gdi_device: &str) -> (u32, u32, i32, i32) {
     let name = to_wide(gdi_device);
     let mut mode = windows_sys::Win32::Graphics::Gdi::DEVMODEW {
         dmSize: size_of::<windows_sys::Win32::Graphics::Gdi::DEVMODEW>() as u16,
@@ -641,7 +648,7 @@ fn current_mode(gdi_device: &str) -> (u32, u32) {
         )
     };
     if ok == 0 {
-        return (0, 0);
+        return (0, 0, 0, 0);
     }
     let bits = match mode.dmBitsPerPel {
         0 => 0,
@@ -649,7 +656,12 @@ fn current_mode(gdi_device: &str) -> (u32, u32) {
         32 => 8,
         other => other,
     };
-    (bits, mode.dmDisplayFrequency)
+    (
+        bits,
+        mode.dmDisplayFrequency,
+        mode.dmPelsWidth as i32,
+        mode.dmPelsHeight as i32,
+    )
 }
 
 fn advanced_color_by_device() -> Vec<(String, AdvancedColor, u32)> {

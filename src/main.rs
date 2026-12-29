@@ -4,6 +4,7 @@
 
 mod choice;
 mod displays;
+mod hover;
 mod icc;
 mod icons;
 mod locale;
@@ -23,13 +24,15 @@ use eframe::egui;
 use icc::{ProfileInfo, load_profile};
 use icons::{Pictures, TrayTone};
 use locale::TrayMode;
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, Rect, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use ui::{TrayFact, paint_settings};
 use watch::{Mark, Status as WatchStatus, Tone};
 use wcs::{Association, DefaultProfile};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-    TranslateMessage, WM_QUIT,
+    SW_SHOWNORMAL, TranslateMessage, WM_QUIT,
 };
 
 const TRAY_GUID: u128 = 0x4c1e_8a7b_9d32_4f6e_a1c0_7b5e_2d9f_1846;
@@ -40,6 +43,7 @@ fn main() {
         std::process::exit(code);
     }
 
+    enable_dpi_awareness();
     let mut runtime = Runtime::new();
     let _ = startup::sync_run_at_startup(runtime.settings.run_at_startup);
     runtime.reload_displays(true);
@@ -53,6 +57,15 @@ fn main() {
         if runtime.quit {
             runtime.shutdown();
         }
+        if runtime.open_settings {
+            runtime.open_settings = false;
+            if let Err(error) = run_settings(&mut runtime) {
+                runtime.tray_error = Some(error.to_string());
+            }
+            runtime.settings_open = false;
+            runtime.sync_trays();
+            continue;
+        }
         if runtime.open_window {
             runtime.open_window = false;
             if let Err(error) = run_window(&mut runtime) {
@@ -63,9 +76,11 @@ fn main() {
             continue;
         }
         pump_messages();
+        hover::tick_fade();
         runtime.poll_menu(None);
+        runtime.poll_tray();
         runtime.tick_background();
-        wait_for_messages(200);
+        wait_for_messages(if hover::is_fading() { 15 } else { 200 });
     }
 }
 
@@ -78,7 +93,16 @@ struct Runtime {
     trays: Vec<TraySlot>,
     pictures: Option<Pictures>,
     show_id: MenuId,
+    settings_id: MenuId,
+    load_id: MenuId,
+    display_config_id: MenuId,
     quit_id: MenuId,
+    menu_key: String,
+    menu_stamps: HashMap<String, String>,
+    hover_key: Option<String>,
+    hover_rect: Option<(i32, i32, i32, i32)>,
+    hover_since: Option<Instant>,
+    hover_hold: bool,
     tray_error: Option<String>,
     displays: Option<Result<Vec<BoundDisplay>, String>>,
     refresh_displays: bool,
@@ -100,8 +124,11 @@ struct Runtime {
     run_at_startup_draft: bool,
     tray_mode_draft: TrayMode,
     tray_icons_draft: HashMap<String, bool>,
+    watch_seconds_draft: String,
     identify_until: Option<Instant>,
     fit_window: u8,
+    open_settings: bool,
+    settings_only: bool,
 }
 
 use ui::{BoundDisplay, Note};
@@ -133,7 +160,16 @@ impl Runtime {
             trays: Vec::new(),
             pictures,
             show_id: MenuId::new("open"),
+            settings_id: MenuId::new("settings"),
+            load_id: MenuId::new("load"),
+            display_config_id: MenuId::new("display-config"),
             quit_id: MenuId::new("quit"),
+            menu_key: "single".to_string(),
+            menu_stamps: HashMap::new(),
+            hover_key: None,
+            hover_rect: None,
+            hover_since: None,
+            hover_hold: false,
             tray_error: None,
             displays: None,
             refresh_displays: false,
@@ -155,15 +191,23 @@ impl Runtime {
             run_at_startup_draft: false,
             tray_mode_draft: TrayMode::Single,
             tray_icons_draft: HashMap::new(),
+            watch_seconds_draft: "5".to_string(),
             identify_until: None,
             fit_window: 0,
+            open_settings: false,
+            settings_only: false,
         }
     }
 
     fn shutdown(&mut self) -> ! {
+        hover::hide();
         self.restore_visual_tests();
         self.trays.clear();
         std::process::exit(0);
+    }
+
+    fn watch_wait(&self) -> Duration {
+        Duration::from_secs(self.settings.watch_seconds())
     }
 
     fn tick_background(&mut self) {
@@ -175,9 +219,9 @@ impl Runtime {
             self.refresh_displays = false;
             self.reload_displays(true);
             self.next_wcs = Instant::now() + Duration::from_secs(60);
-            self.next_ramp = Instant::now() + Duration::from_secs(5);
+            self.next_ramp = Instant::now() + self.watch_wait();
         } else if self.next_ramp <= Instant::now() {
-            self.next_ramp = Instant::now() + Duration::from_secs(5);
+            self.next_ramp = Instant::now() + self.watch_wait();
             self.run_watch();
         }
         if self.window_open && self.next_wcs <= Instant::now() {
@@ -201,15 +245,39 @@ impl Runtime {
         while let Ok(event) = receiver.try_recv() {
             if event.id == self.show_id {
                 self.refresh_displays = true;
+                self.clear_hover();
                 if self.window_open {
                     if let Some(ctx) = ctx {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
                 } else {
                     self.open_window = true;
+                    if self.settings_only
+                        && let Some(ctx) = ctx
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 }
+            } else if event.id == self.settings_id {
+                self.clear_hover();
+                self.fill_settings_drafts();
+                if self.window_open || self.settings_only {
+                    self.settings_open = true;
+                    if let Some(ctx) = ctx {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                } else {
+                    self.open_settings = true;
+                }
+            } else if event.id == self.load_id {
+                self.clear_hover();
+                self.load_from_menu(&self.menu_key.clone());
+            } else if event.id == self.display_config_id {
+                self.clear_hover();
+                open_windows_display_settings();
             } else if event.id == self.quit_id {
                 self.quit = true;
+                self.clear_hover();
                 if let Some(ctx) = ctx {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else {
@@ -217,6 +285,168 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    fn poll_tray(&mut self) {
+        let receiver = TrayIconEvent::receiver();
+        while let Ok(event) = receiver.try_recv() {
+            match event {
+                TrayIconEvent::Click {
+                    id, rect, button, ..
+                } => {
+                    if button == MouseButton::Right {
+                        self.menu_key = id.as_ref().to_string();
+                    }
+                    self.hold_hover(tray_place(rect));
+                }
+                TrayIconEvent::DoubleClick {
+                    id, rect, button, ..
+                } => {
+                    if button == MouseButton::Right {
+                        self.menu_key = id.as_ref().to_string();
+                    }
+                    self.hold_hover(tray_place(rect));
+                }
+                TrayIconEvent::Enter { id, rect, .. } | TrayIconEvent::Move { id, rect, .. } => {
+                    let key = id.as_ref().to_string();
+                    let place = tray_place(rect);
+                    if self.hover_hold {
+                        self.hover_rect = Some(place);
+                        if !hover::cursor_in(place) {
+                            self.hover_hold = false;
+                            self.clear_hover();
+                        }
+                        continue;
+                    }
+                    if self.hover_key.as_deref() != Some(key.as_str()) {
+                        self.hover_since = Some(Instant::now());
+                        hover::hide();
+                    }
+                    self.hover_key = Some(key);
+                    self.hover_rect = Some(place);
+                }
+                TrayIconEvent::Leave { .. } => {
+                    self.hover_hold = false;
+                    self.clear_hover();
+                }
+                _ => {}
+            }
+        }
+        self.tick_hover();
+    }
+
+    fn tick_hover(&mut self) {
+        let Some(place) = self.hover_rect else {
+            return;
+        };
+        if !hover::cursor_in(place) {
+            self.hover_hold = false;
+            self.clear_hover();
+            return;
+        }
+        if hover::button_down() {
+            self.hold_hover(place);
+            return;
+        }
+        if self.hover_hold {
+            return;
+        }
+        let Some(since) = self.hover_since else {
+            return;
+        };
+        if Instant::now() < since + Duration::from_millis(500) {
+            return;
+        }
+        if let Some(key) = self.hover_key.clone() {
+            hover::show(self.tray_facts(&key), place.0, place.1, place.2, place.3);
+        }
+    }
+
+    fn hold_hover(&mut self, place: (i32, i32, i32, i32)) {
+        self.hover_hold = true;
+        self.hover_key = None;
+        self.hover_since = None;
+        self.hover_rect = Some(place);
+        hover::hide();
+    }
+
+    fn clear_hover(&mut self) {
+        self.hover_hold = false;
+        self.hover_key = None;
+        self.hover_rect = None;
+        self.hover_since = None;
+        hover::hide();
+    }
+
+    fn tray_facts(&self, key: &str) -> Vec<TrayFact> {
+        let lang = self.settings.lang();
+        match self.displays.as_ref() {
+            Some(Ok(displays)) if displays.is_empty() => vec![TrayFact {
+                name: "Huerig".to_string(),
+                mode: String::new(),
+                status: locale::text(lang, "No attached display.").to_string(),
+                tone: ui::StatusTone::Warn,
+            }],
+            Some(Ok(displays)) => displays
+                .iter()
+                .filter(|display| key == "single" || display.status.listed.device_key == key)
+                .map(|display| {
+                    ui::tray_fact(
+                        display,
+                        &self.settings.names,
+                        self.visual_tests
+                            .get(&display.status.listed.device_key)
+                            .copied(),
+                        lang,
+                    )
+                })
+                .collect(),
+            Some(Err(error)) => vec![TrayFact {
+                name: "Huerig".to_string(),
+                mode: String::new(),
+                status: error.clone(),
+                tone: ui::StatusTone::Bad,
+            }],
+            None => vec![TrayFact {
+                name: "Huerig".to_string(),
+                mode: String::new(),
+                status: locale::text(lang, "Displays load with the window.").to_string(),
+                tone: ui::StatusTone::Warn,
+            }],
+        }
+    }
+
+    fn load_enabled(&self, key: &str) -> bool {
+        let Some(Ok(displays)) = self.displays.as_ref() else {
+            return false;
+        };
+        displays.iter().any(|display| {
+            (key == "single" || display.status.listed.device_key == key)
+                && matches!(display.profile, Some(Ok(_)))
+        })
+    }
+
+    fn load_from_menu(&mut self, key: &str) {
+        let targets: Vec<(String, String)> = match self.displays.as_ref() {
+            Some(Ok(displays)) => displays
+                .iter()
+                .filter(|display| {
+                    (key == "single" || display.status.listed.device_key == key)
+                        && matches!(display.profile, Some(Ok(_)))
+                })
+                .map(|display| {
+                    (
+                        display.status.listed.gdi_device.clone(),
+                        display.status.listed.device_key.clone(),
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (gdi, device_key) in targets {
+            self.note = Some(self.run_job(Job::Ramp { gdi, device_key }));
+        }
+        self.refresh_displays = true;
     }
 
     fn wanted_tray_keys(&self) -> Vec<String> {
@@ -243,6 +473,7 @@ impl Runtime {
         let current: Vec<String> = self.trays.iter().map(|slot| slot.key.clone()).collect();
         if current != wanted {
             self.trays.clear();
+            self.menu_stamps.clear();
             match self.build_trays(&wanted) {
                 Ok(trays) => {
                     self.trays = trays;
@@ -267,14 +498,14 @@ impl Runtime {
             .ok_or_else(|| "cannot read the icon".to_string())?;
         let mut trays = Vec::new();
         for key in keys {
-            let (rgba, tip) = self.tray_picture(pictures, key)?;
+            let rgba = self.tray_picture(pictures, key)?;
             let icon =
                 Icon::from_rgba(rgba.2, rgba.0, rgba.1).map_err(|error| error.to_string())?;
             let tray = TrayIconBuilder::new()
                 .with_id(key)
-                .with_menu(Box::new(self.tray_menu()?))
+                .with_menu(Box::new(self.tray_menu(key)?))
                 .with_icon(icon)
-                .with_tooltip(&tip)
+                .with_tooltip("")
                 .with_menu_on_left_click(false)
                 .with_menu_on_right_click(true)
                 .with_guid(guid_for(key))
@@ -288,12 +519,48 @@ impl Runtime {
         Ok(trays)
     }
 
-    fn tray_menu(&self) -> Result<Menu, String> {
+    fn tray_menu(&self, key: &str) -> Result<Menu, String> {
         let lang = self.settings.lang();
         let menu = Menu::new();
+        for (index, fact) in self.tray_facts(key).into_iter().enumerate() {
+            if index > 0 {
+                menu.append(&PredefinedMenuItem::separator())
+                    .map_err(|error| error.to_string())?;
+            }
+            append_info(&menu, format!("info:{key}:{index}:name"), &fact.name)?;
+            if !fact.mode.is_empty() {
+                append_info(&menu, format!("info:{key}:{index}:mode"), &fact.mode)?;
+            }
+            append_info(&menu, format!("info:{key}:{index}:status"), &fact.status)?;
+        }
+        menu.append(&PredefinedMenuItem::separator())
+            .map_err(|error| error.to_string())?;
+        menu.append(&MenuItem::with_id(
+            self.load_id.clone(),
+            locale::text(lang, "Load calibration"),
+            self.load_enabled(key),
+            None,
+        ))
+        .map_err(|error| error.to_string())?;
+        menu.append(&PredefinedMenuItem::separator())
+            .map_err(|error| error.to_string())?;
         menu.append(&MenuItem::with_id(
             self.show_id.clone(),
             locale::text(lang, "Open Huerig"),
+            true,
+            None,
+        ))
+        .map_err(|error| error.to_string())?;
+        menu.append(&MenuItem::with_id(
+            self.settings_id.clone(),
+            locale::text(lang, "Settings"),
+            true,
+            None,
+        ))
+        .map_err(|error| error.to_string())?;
+        menu.append(&MenuItem::with_id(
+            self.display_config_id.clone(),
+            locale::text(lang, "Open Windows display config"),
             true,
             None,
         ))
@@ -308,33 +575,59 @@ impl Runtime {
         Ok(menu)
     }
 
+    fn menu_stamp(&self, key: &str) -> String {
+        let mut stamp = format!("{}|{}|", self.settings.language, self.load_enabled(key));
+        for fact in self.tray_facts(key) {
+            stamp.push_str(&fact.name);
+            stamp.push('|');
+            stamp.push_str(&fact.mode);
+            stamp.push('|');
+            stamp.push_str(&fact.status);
+            stamp.push('\n');
+        }
+        stamp
+    }
+
+    fn refresh_tray_menus(&mut self) {
+        let keys: Vec<String> = self.trays.iter().map(|slot| slot.key.clone()).collect();
+        for key in keys {
+            let stamp = self.menu_stamp(&key);
+            if self.menu_stamps.get(&key) == Some(&stamp) {
+                continue;
+            }
+            let Ok(menu) = self.tray_menu(&key) else {
+                continue;
+            };
+            if let Some(slot) = self.trays.iter().find(|slot| slot.key == key) {
+                slot.icon.set_menu(Some(Box::new(menu)));
+                self.menu_stamps.insert(key, stamp);
+            }
+        }
+    }
+
     fn refresh_tray_look(&mut self) {
         let Some(pictures) = self.pictures.clone() else {
             return;
         };
         let keys: Vec<String> = self.trays.iter().map(|slot| slot.key.clone()).collect();
-        let looks: Vec<Result<((u32, u32, Vec<u8>), String), String>> = keys
+        let looks: Vec<Result<(u32, u32, Vec<u8>), String>> = keys
             .iter()
             .map(|key| self.tray_picture(&pictures, key))
             .collect();
         for (slot, look) in self.trays.iter().zip(looks) {
-            if let Ok((rgba, tip)) = look {
+            if let Ok(rgba) = look {
                 if let Ok(icon) = Icon::from_rgba(rgba.2, rgba.0, rgba.1) {
                     let _ = slot.icon.set_icon(Some(icon));
                 }
-                let _ = slot.icon.set_tooltip(Some(tip));
+                let _ = slot.icon.set_tooltip(Some(""));
             }
         }
+        self.refresh_tray_menus();
     }
 
-    fn tray_picture(
-        &self,
-        pictures: &Pictures,
-        key: &str,
-    ) -> Result<((u32, u32, Vec<u8>), String), String> {
+    fn tray_picture(&self, pictures: &Pictures, key: &str) -> Result<(u32, u32, Vec<u8>), String> {
         if key == "single" {
-            let rgba = pictures.single_tray(self.single_tone())?;
-            Ok((rgba, self.single_tooltip()))
+            pictures.single_tray(self.single_tone())
         } else {
             let display = self.display_by_key(key);
             let number = display
@@ -343,8 +636,7 @@ impl Runtime {
             let tone = display
                 .map(|display| self.display_tone(display))
                 .unwrap_or(TrayTone::Bad);
-            let rgba = pictures.display_tray(&number, tone)?;
-            Ok((rgba, self.display_tooltip(key)))
+            pictures.display_tray(&number, tone)
         }
     }
 
@@ -357,25 +649,6 @@ impl Runtime {
             Mark::Warn | Mark::Process | Mark::Exception => TrayTone::Warn,
             Mark::Unchecked | Mark::Error => TrayTone::Bad,
         }
-    }
-
-    fn single_tooltip(&self) -> String {
-        let lang = self.settings.lang();
-        let mut text = locale::say(lang, &self.watch.text);
-        if !self.visual_tests.is_empty() {
-            let mut labels: Vec<String> = self
-                .visual_tests
-                .values()
-                .map(|test| locale::say(lang, test.running_label()))
-                .collect();
-            labels.sort();
-            labels.dedup();
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&labels.join("\n"));
-        }
-        text
     }
 
     fn display_tone(&self, display: &BoundDisplay) -> TrayTone {
@@ -391,45 +664,6 @@ impl Runtime {
             RampVerdict::Skipped(_) => TrayTone::Warn,
             RampVerdict::Mismatch { .. } | RampVerdict::Unreadable(_) => TrayTone::Bad,
         }
-    }
-
-    fn display_tooltip(&self, key: &str) -> String {
-        let lang = self.settings.lang();
-        let Some(display) = self.display_by_key(key) else {
-            return "Huerig".to_string();
-        };
-        let name = self
-            .settings
-            .names
-            .get(key)
-            .filter(|name| !name.is_empty())
-            .cloned()
-            .unwrap_or_else(|| display.status.listed.name.clone());
-        let status = if let Some(test) = self.visual_tests.get(key) {
-            locale::say(lang, test.running_label())
-        } else if matches!(display.status.advanced_color, AdvancedColor::On("HDR")) {
-            locale::text(lang, "HDR enabled, calibration controlled by system.").to_string()
-        } else if matches!(display.status.advanced_color, AdvancedColor::On(_)) {
-            locale::text(
-                lang,
-                "Advanced Color enabled, calibration controlled by system.",
-            )
-            .to_string()
-        } else {
-            match &display.status.ramp {
-                RampVerdict::Match => locale::text(lang, "Matches profile.").to_string(),
-                RampVerdict::MatchQuantized { .. } => {
-                    locale::text(lang, "Matches profile after 8-bit rounding.").to_string()
-                }
-                RampVerdict::Mismatch { .. } => {
-                    locale::text(lang, "Does not match profile!").to_string()
-                }
-                RampVerdict::Unreadable(error) | RampVerdict::Skipped(error) => {
-                    locale::say(lang, error)
-                }
-            }
-        };
-        format!("{name}\n{status}")
     }
 
     fn display_by_key(&self, key: &str) -> Option<&BoundDisplay> {
@@ -778,6 +1012,7 @@ impl Runtime {
         self.run_at_startup_draft = self.settings.run_at_startup;
         self.tray_mode_draft = self.settings.tray_mode;
         self.tray_icons_draft = self.settings.tray_icons.clone();
+        self.watch_seconds_draft = self.settings.watch_seconds().to_string();
         self.name_drafts.clear();
         let Some(Ok(displays)) = self.displays.as_ref() else {
             return;
@@ -797,6 +1032,14 @@ impl Runtime {
         self.settings.run_at_startup = self.run_at_startup_draft;
         self.settings.tray_mode = self.tray_mode_draft;
         self.settings.tray_icons = self.tray_icons_draft.clone();
+        self.settings.watch_seconds = self
+            .watch_seconds_draft
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|seconds| *seconds >= 1)
+            .unwrap_or(5);
+        self.next_ramp = Instant::now() + self.watch_wait();
         for (key, draft) in &self.name_drafts {
             let name = draft.trim();
             if name.is_empty() {
@@ -830,13 +1073,20 @@ struct WindowApp<'a> {
 impl eframe::App for WindowApp<'_> {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.runtime.poll_menu(Some(ctx));
+        self.runtime.poll_tray();
+        hover::tick_fade();
         if self.runtime.quit {
+            hover::hide();
             self.runtime.restore_visual_tests();
             self.runtime.trays.clear();
             std::process::exit(0);
         }
         self.runtime.tick_background();
-        ctx.request_repaint_after(Duration::from_millis(200));
+        ctx.request_repaint_after(Duration::from_millis(if hover::is_fading() {
+            15
+        } else {
+            200
+        }));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -862,6 +1112,7 @@ impl eframe::App for WindowApp<'_> {
                 run_at_startup_draft: &mut self.runtime.run_at_startup_draft,
                 tray_mode_draft: &mut self.runtime.tray_mode_draft,
                 tray_icons_draft: &mut self.runtime.tray_icons_draft,
+                watch_seconds_draft: &mut self.runtime.watch_seconds_draft,
                 identify,
             },
         );
@@ -928,6 +1179,117 @@ impl eframe::App for WindowApp<'_> {
             self.runtime.fit_window -= 1;
             ui.ctx().request_repaint();
         }
+    }
+}
+
+struct SettingsApp<'a> {
+    runtime: &'a mut Runtime,
+}
+
+impl eframe::App for SettingsApp<'_> {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.runtime.poll_menu(Some(ctx));
+        self.runtime.poll_tray();
+        hover::tick_fade();
+        if self.runtime.quit {
+            hover::hide();
+            self.runtime.restore_visual_tests();
+            self.runtime.trays.clear();
+            std::process::exit(0);
+        }
+        if self.runtime.open_window || !self.runtime.settings_open {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        self.runtime.tick_background();
+        ctx.request_repaint_after(Duration::from_millis(if hover::is_fading() {
+            15
+        } else {
+            200
+        }));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let action = paint_settings(
+            ui,
+            &mut crate::ui::WindowView {
+                tray_error: self.runtime.tray_error.as_deref(),
+                watch: &self.runtime.watch,
+                displays: self.runtime.displays.as_ref(),
+                note: self.runtime.note.as_ref(),
+                visual_tests: &self.runtime.visual_tests,
+                watch_block: self.runtime.watch_block.as_deref(),
+                lang: self.runtime.settings.lang(),
+                names: &self.runtime.settings.names,
+                settings_open: &mut self.runtime.settings_open,
+                name_drafts: &mut self.runtime.name_drafts,
+                lang_draft: &mut self.runtime.lang_draft,
+                exceptions_draft: &mut self.runtime.exceptions_draft,
+                run_at_startup_draft: &mut self.runtime.run_at_startup_draft,
+                tray_mode_draft: &mut self.runtime.tray_mode_draft,
+                tray_icons_draft: &mut self.runtime.tray_icons_draft,
+                watch_seconds_draft: &mut self.runtime.watch_seconds_draft,
+                identify: false,
+            },
+        );
+        match action {
+            Some(crate::ui::WindowAction::SaveSettings) => {
+                self.runtime.commit_settings_drafts();
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(crate::ui::WindowAction::CancelSettings) => {
+                self.runtime.settings_open = false;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(crate::ui::WindowAction::AddDefaultProcesses) => {
+                let lines = locale::exceptions_from_text(&self.runtime.exceptions_draft);
+                self.runtime.exceptions_draft =
+                    locale::exceptions_text(&watch::add_missing_defaults(&lines));
+                ui.ctx().request_repaint();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn run_settings(runtime: &mut Runtime) -> eframe::Result {
+    runtime.settings_only = true;
+    runtime.settings_open = true;
+    runtime.fill_settings_drafts();
+    runtime.refresh_displays = true;
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(locale::text(runtime.settings.lang(), "Settings"))
+        .with_inner_size([560.0, 960.0])
+        .with_min_inner_size([420.0, 420.0]);
+    if let Some(pictures) = runtime.pictures.as_ref() {
+        let (icon_w, icon_h, rgba) = pictures.window_rgba();
+        viewport = viewport.with_icon(egui::IconData {
+            width: icon_w,
+            height: icon_h,
+            rgba,
+        });
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        run_and_return: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Huerig Settings",
+        options,
+        Box::new(move |cc| {
+            let mut fonts = egui::FontDefinitions::default();
+            egui_phosphor_icons::add_fonts(&mut fonts);
+            cc.egui_ctx.set_fonts(fonts);
+            ui::apply_theme(&cc.egui_ctx);
+            Ok(Box::new(SettingsApp { runtime }))
+        }),
+    )
+}
+
+impl Drop for SettingsApp<'_> {
+    fn drop(&mut self) {
+        self.runtime.settings_only = false;
+        self.runtime.settings_open = false;
     }
 }
 
@@ -1130,6 +1492,43 @@ fn pick_profile_file(lang: locale::Lang) -> Option<PathBuf> {
     }
 }
 
+fn append_info(menu: &Menu, id: String, text: &str) -> Result<(), String> {
+    menu.append(&MenuItem::with_id(MenuId::new(id), text, false, None))
+        .map_err(|error| error.to_string())
+}
+
+fn open_windows_display_settings() {
+    let operation: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = "ms-settings:display\0".encode_utf16().collect();
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn enable_dpi_awareness() {
+    unsafe {
+        windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
+}
+
+fn tray_place(rect: Rect) -> (i32, i32, i32, i32) {
+    (
+        rect.position.x.round() as i32,
+        rect.position.y.round() as i32,
+        rect.size.width as i32,
+        rect.size.height as i32,
+    )
+}
+
 fn guid_for(key: &str) -> u128 {
     if key == "single" {
         return TRAY_GUID;
@@ -1146,6 +1545,7 @@ fn pump_messages() {
     unsafe {
         let mut msg = MSG::default();
         while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            hover::hide_if_clicked();
             if msg.message == WM_QUIT {
                 continue;
             }

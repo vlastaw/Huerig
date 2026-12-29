@@ -1,15 +1,15 @@
-//! Window and tray pictures. Status circles are recoloured in memory.
+//! Window and tray pictures. The tray fill is recoloured in memory.
 
 use image::imageops::FilterType;
 use image::{Rgba, RgbaImage};
 
 const WINDOW_PNG: &[u8] = include_bytes!("../assets/icon.png");
-const TRAY_SINGLE_PNG: &[u8] = include_bytes!("../assets/icon_tray-single.png");
-const TRAY_DISPLAY_PNG: &[u8] = include_bytes!("../assets/icon_tray.png");
+const TRAY_PNG: &[u8] = include_bytes!("../assets/icon_tray.png");
 
 const TRAY_SIZE: u32 = 64;
-const NUMBER_CIRCLE: [u8; 3] = [13, 32, 85];
-const TAN: [u8; 3] = [173, 144, 125];
+const FILL: [u8; 3] = [109, 130, 109];
+const FILL_HEIGHT: f32 = 0.90;
+const FILL_WIDTH: f32 = 0.90;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayTone {
@@ -26,21 +26,26 @@ impl TrayTone {
             Self::Bad => [220, 80, 70],
         }
     }
+
+    fn number_rgb(self) -> [u8; 3] {
+        match self {
+            Self::Good | Self::Warn => [0, 0, 0],
+            Self::Bad => [255, 255, 255],
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct Pictures {
     window: RgbaImage,
-    single: RgbaImage,
-    display: RgbaImage,
+    tray: RgbaImage,
 }
 
 impl Pictures {
     pub fn load() -> Result<Self, String> {
         Ok(Self {
             window: decode(WINDOW_PNG)?,
-            single: decode(TRAY_SINGLE_PNG)?,
-            display: decode(TRAY_DISPLAY_PNG)?,
+            tray: decode(TRAY_PNG)?,
         })
     }
 
@@ -53,8 +58,8 @@ impl Pictures {
     }
 
     pub fn single_tray(&self, tone: TrayTone) -> Result<(u32, u32, Vec<u8>), String> {
-        let mut image = self.single.clone();
-        recolor_black_circle(&mut image, tone.rgb());
+        let mut image = self.tray.clone();
+        recolor_fill(&mut image, tone.rgb());
         Ok(tray_rgba(image))
     }
 
@@ -63,11 +68,10 @@ impl Pictures {
         number: &str,
         tone: TrayTone,
     ) -> Result<(u32, u32, Vec<u8>), String> {
-        let mut image = self.display.clone();
-        let circle = recolor_tan_circle(&mut image);
-        recolor_black_circle(&mut image, tone.rgb());
-        if let Some(circle) = circle {
-            draw_number(&mut image, circle, number);
+        let mut image = self.tray.clone();
+        let fill = recolor_fill(&mut image, tone.rgb());
+        if let Some(fill) = fill {
+            draw_number(&mut image, fill, number, tone.number_rgb());
         }
         Ok(tray_rgba(image))
     }
@@ -84,56 +88,47 @@ fn tray_rgba(image: RgbaImage) -> (u32, u32, Vec<u8>) {
     (TRAY_SIZE, TRAY_SIZE, scaled.into_raw())
 }
 
-fn recolor_black_circle(image: &mut RgbaImage, color: [u8; 3]) {
-    let Some(circle) = find_circle(image, |x, y, pixel| {
-        x > image.width() * 3 / 5 && y > image.height() / 2 && tight_black(pixel)
-    }) else {
-        return;
-    };
-    recolor_inside(image, circle, near_black, color);
-}
-
-fn tight_black(pixel: &Rgba<u8>) -> bool {
-    pixel[3] >= 200 && pixel[0] <= 8 && pixel[1] <= 8 && pixel[2] <= 8
-}
-
-fn near_black(pixel: &Rgba<u8>) -> bool {
-    pixel[3] >= 16 && pixel[0] <= 32 && pixel[1] <= 32 && pixel[2] <= 32
-}
-
 #[derive(Clone, Copy)]
-struct Circle {
-    cx: f32,
-    cy: f32,
-    radius: f32,
+struct FillRect {
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
 }
 
-fn recolor_tan_circle(image: &mut RgbaImage) -> Option<Circle> {
-    let circle = find_circle(image, |x, y, pixel| {
-        x > image.width() * 3 / 5 && y < image.height() / 2 && near_tan(pixel)
-    })?;
-    recolor_inside(image, circle, near_tan, NUMBER_CIRCLE);
-    Some(circle)
+impl FillRect {
+    fn width(self) -> f32 {
+        (self.max_x - self.min_x + 1) as f32
+    }
+
+    fn height(self) -> f32 {
+        (self.max_y - self.min_y + 1) as f32
+    }
+
+    fn cx(self) -> f32 {
+        (self.min_x + self.max_x) as f32 / 2.0
+    }
+
+    fn cy(self) -> f32 {
+        (self.min_y + self.max_y) as f32 / 2.0
+    }
 }
 
-fn near_tan(pixel: &Rgba<u8>) -> bool {
+fn is_fill(pixel: &Rgba<u8>) -> bool {
     pixel[3] >= 16
-        && pixel[0].abs_diff(TAN[0]) <= 12
-        && pixel[1].abs_diff(TAN[1]) <= 12
-        && pixel[2].abs_diff(TAN[2]) <= 12
+        && pixel[0].abs_diff(FILL[0]) <= 8
+        && pixel[1].abs_diff(FILL[1]) <= 8
+        && pixel[2].abs_diff(FILL[2]) <= 8
 }
 
-fn find_circle(
-    image: &RgbaImage,
-    predicate: impl Fn(u32, u32, &Rgba<u8>) -> bool,
-) -> Option<Circle> {
+fn recolor_fill(image: &mut RgbaImage, color: [u8; 3]) -> Option<FillRect> {
     let mut min_x = image.width();
     let mut min_y = image.height();
     let mut max_x = 0;
     let mut max_y = 0;
     let mut found = false;
-    for (x, y, pixel) in image.enumerate_pixels() {
-        if !predicate(x, y, pixel) {
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        if !is_fill(pixel) {
             continue;
         }
         found = true;
@@ -141,39 +136,19 @@ fn find_circle(
         min_y = min_y.min(y);
         max_x = max_x.max(x);
         max_y = max_y.max(y);
+        pixel[0] = color[0];
+        pixel[1] = color[1];
+        pixel[2] = color[2];
     }
-    if !found {
-        return None;
-    }
-    Some(Circle {
-        cx: (min_x + max_x) as f32 / 2.0,
-        cy: (min_y + max_y) as f32 / 2.0,
-        radius: ((max_x - min_x).max(max_y - min_y) as f32) / 2.0,
+    found.then_some(FillRect {
+        min_x,
+        min_y,
+        max_x,
+        max_y,
     })
 }
 
-fn recolor_inside(
-    image: &mut RgbaImage,
-    circle: Circle,
-    predicate: impl Fn(&Rgba<u8>) -> bool,
-    color: [u8; 3],
-) {
-    let radius = circle.radius + 2.0;
-    for (x, y, pixel) in image.enumerate_pixels_mut() {
-        if !predicate(pixel) {
-            continue;
-        }
-        let dx = x as f32 - circle.cx;
-        let dy = y as f32 - circle.cy;
-        if dx * dx + dy * dy <= radius * radius {
-            pixel[0] = color[0];
-            pixel[1] = color[1];
-            pixel[2] = color[2];
-        }
-    }
-}
-
-fn draw_number(image: &mut RgbaImage, circle: Circle, number: &str) {
+fn draw_number(image: &mut RgbaImage, fill: FillRect, number: &str, color: [u8; 3]) {
     let digits: Vec<char> = number.chars().filter(|ch| ch.is_ascii_digit()).collect();
     if digits.is_empty() {
         return;
@@ -182,11 +157,16 @@ fn draw_number(image: &mut RgbaImage, circle: Circle, number: &str) {
     let glyph_h = 7.0;
     let gap = 1.0;
     let count = digits.len() as f32;
-    let scale = (circle.radius * 1.15 / glyph_h).max(1.0);
-    let width = (count * glyph_w + (count - 1.0) * gap) * scale;
+    let mut scale = (fill.height() * FILL_HEIGHT / glyph_h).max(1.0);
+    let mut width = (count * glyph_w + (count - 1.0) * gap) * scale;
+    let max_width = fill.width() * FILL_WIDTH;
+    if width > max_width {
+        scale *= max_width / width;
+        width = max_width;
+    }
     let height = glyph_h * scale;
-    let origin_x = circle.cx - width / 2.0;
-    let origin_y = circle.cy - height / 2.0;
+    let origin_x = fill.cx() - width / 2.0;
+    let origin_y = fill.cy() - height / 2.0;
     for (index, digit) in digits.iter().enumerate() {
         let bits = glyph(*digit);
         let left = origin_x + index as f32 * (glyph_w + gap) * scale;
@@ -197,29 +177,38 @@ fn draw_number(image: &mut RgbaImage, circle: Circle, number: &str) {
                 }
                 fill_block(
                     image,
-                    circle,
+                    fill,
                     left + col as f32 * scale,
                     origin_y + row as f32 * scale,
                     scale,
+                    color,
                 );
             }
         }
     }
 }
 
-fn fill_block(image: &mut RgbaImage, circle: Circle, left: f32, top: f32, size: f32) {
-    let x0 = left.floor().max(0.0) as u32;
-    let y0 = top.floor().max(0.0) as u32;
-    let x1 = (left + size).ceil().min(image.width() as f32) as u32;
-    let y1 = (top + size).ceil().min(image.height() as f32) as u32;
-    let radius = (circle.radius - 4.0).max(1.0);
+fn fill_block(
+    image: &mut RgbaImage,
+    fill: FillRect,
+    left: f32,
+    top: f32,
+    size: f32,
+    color: [u8; 3],
+) {
+    let x0 = left.floor().max(fill.min_x as f32).max(0.0) as u32;
+    let y0 = top.floor().max(fill.min_y as f32).max(0.0) as u32;
+    let x1 = (left + size)
+        .ceil()
+        .min((fill.max_x + 1) as f32)
+        .min(image.width() as f32) as u32;
+    let y1 = (top + size)
+        .ceil()
+        .min((fill.max_y + 1) as f32)
+        .min(image.height() as f32) as u32;
     for y in y0..y1 {
         for x in x0..x1 {
-            let dx = x as f32 - circle.cx;
-            let dy = y as f32 - circle.cy;
-            if dx * dx + dy * dy <= radius * radius {
-                image.put_pixel(x, y, Rgba([255, 255, 255, 255]));
-            }
+            image.put_pixel(x, y, Rgba([color[0], color[1], color[2], 255]));
         }
     }
 }
@@ -280,7 +269,12 @@ mod tests {
         assert!(
             green
                 .chunks(4)
-                .any(|pixel| pixel[1] > pixel[0] && pixel[1] > 80)
+                .any(|pixel| pixel[0] == 80 && pixel[1] == 170 && pixel[2] == 110)
+        );
+        assert!(
+            green
+                .chunks(4)
+                .all(|pixel| !(pixel[0] == FILL[0] && pixel[1] == FILL[1] && pixel[2] == FILL[2]))
         );
 
         let (_, _, numbered) = pictures.display_tray("2", TrayTone::Bad).expect("display");
@@ -288,6 +282,12 @@ mod tests {
             numbered
                 .chunks(4)
                 .any(|pixel| pixel[0] > 240 && pixel[1] > 240 && pixel[2] > 240)
+        );
+        let (_, _, yellow) = pictures.display_tray("1", TrayTone::Warn).expect("yellow");
+        assert!(
+            yellow
+                .chunks(4)
+                .any(|pixel| pixel[0] < 20 && pixel[1] < 20 && pixel[2] < 20)
         );
         assert_eq!(display_number(r"\\.\DISPLAY2"), "2");
     }

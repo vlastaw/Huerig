@@ -1,56 +1,112 @@
-# Huerig
+# AGENTS.md
 
-Windows utilita pro správu displeje. Rust, ne Python a ne port DisplayCAL 1:1. Bez měření, bez Argyllu a bez `dispwin`. Jméno aplikace je Huerig, crate `huerig`. Texty v okně jsou česky.
+> Guidance for AI coding agents working in this repo. Read this first.
+> **Before building, changing, or debugging anything: verify live state** (read the actual
+> code, schema, config, and deployed branch). Do not act on stale assumptions.
 
-The maintainer starts each stage. Pracuje po etapách a každou si sám spouští. Další etapa se nezačíná, dokud o ni neřekne.
+<!-- agents-md:begin id=communication -->
+## Talking to the human
 
-## Kde co leží
+How to format replies. The reader works in a terminal and finds dense walls of text hard to parse.
 
-- Aplikace: `d:\Dev\huerig`
-- Reference (jen číst, jen konkrétní funkci): `d:\Dev\displaycal-py3`
-- Plán etap: `local plan file`
+- Lead with the answer in one sentence. Put the detail after it.
+- Short paragraphs, 2 to 3 sentences max, with a blank line between them.
+- Bold at most one thing per message. If everything is bold, nothing stands out.
+- Three or more items become a list, not a packed paragraph.
+- No em-dashes. Use a period or a comma.
+- No emojis in replies unless the human asks for them.
+- Plain language over jargon. Explain as if the reader is smart but not deep in this stack.
+- Keep replies short. If a reply would run long, give the headline and ask before expanding.
+- End with at most one question.
+<!-- agents-md:end id=communication -->
+
+<!-- agents-md:begin id=overview -->
+## Overview
+Huerig is a Windows display utility in Rust, crate `huerig`. It assigns ICC profiles, loads `vcgt` into the GDI ramp, and watches that ramp. No measurement, no Argyll, no `dispwin`. Work proceeds in stages; do not start the next stage until he asks. Stage 8, DDC sliders, does not start on its own.
+<!-- agents-md:end id=overview -->
+
+<!-- agents-md:begin id=commands -->
+## Commands
+There is no separate install script. Cargo fetches crates on build. Put `%USERPROFILE%\.cargo\bin` on `PATH`. Build the user exe with `CARGO_TARGET_DIR=d:\Dev\huerig\target`.
+
+- Build: `$env:CARGO_TARGET_DIR='d:\Dev\huerig\target'; cargo build`
+- Test: `$env:CARGO_TARGET_DIR='d:\Dev\huerig\target'; cargo test -- --test-threads=1`
+- Format: `cargo fmt`
+- Refresh snapshots: `$env:UPDATE_SNAPSHOTS='1'; cargo test -- --test-threads=1`
 - Debug exe: `d:\Dev\huerig\target\debug\huerig.exe`
-- Release později: `d:\Dev\huerig\target\release\huerig.exe`
-- Profil je po displejích. Výchozí je soubor, který má ten displej přiřazený ve Windows. `DEFAULT_PROFILE` v `src/icc.rs` zůstává jen pro test čtečky: optional local test profile.
+<!-- agents-md:end id=commands -->
 
-Sandbox při `cargo test` umí odvést `CARGO_TARGET_DIR` do dočasné cache. Exe pro uživatele stavět s `CARGO_TARGET_DIR=d:\Dev\huerig\target`.
+<!-- agents-md:begin id=testing -->
+## Testing
+Unit tests live in `src/` modules. Picture tests use `egui_kittest` and compare `tests/snapshots`. Run `cargo test -- --test-threads=1`. A change is done when format, those tests, and the debug build succeed. Do not open the Huerig window in a build session.
+<!-- agents-md:end id=testing -->
 
-## Etapy 1–7 jsou hotové
+<!-- agents-md:begin id=structure -->
+## Project structure
+- `src/main.rs`: headless start, tray loop, window on **Open Huerig**, Settings from the tray menu
+- `src/ui.rs`: window and settings drawing, picture tests
+- `src/locale.rs`: English default, optional Czech, `%APPDATA%\Huerig\settings.json`
+- `src/displays.rs`: monitors, gamma ramp, visual-test ramps
+- `src/watch.rs`: ramp watch and process exceptions. The interval is `watch_seconds` in settings, default 5
+- `src/wcs.rs`: short `--wcs-default` / `--wcs-query` / `--wcs-assign` process
+- `src/choice.rs`: saved profile versus the Windows assignment
+- `src/icc.rs`: selective ICC read; `DEFAULT_PROFILE` is only for the reader test
+- `src/icons.rs`: tray and window pictures from `assets/`, recoloured in memory
+- `src/hover.rs`: tray hover window with display facts and coloured calibration status
+- `src/startup.rs`: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Huerig`
+- `assets/`: `icon.png`, `icon_tray.png`
+- `vendor/egui_phosphor_icons`: Phosphor icons built against egui 0.38
+- DisplayCAL reference, read only for one named function: `d:\Dev\displaycal-py3`
+<!-- agents-md:end id=structure -->
 
-`cargo test` prošel. Běžící `huerig.exe` nešel přepsat, nový build je `target\debug\huerig-stage45.exe`. Spuštění nechá ikonu v oznamovací oblasti. Pravé tlačítko: **Údaje o profilu** a **Ukončit**. Zavření okna aplikaci nechá v liště. **Ukončit** v nabídce ikony proces skončí. Zavření okna se ruší přes `CancelClose`, proto Ukončit nesmí posílat totéž zavření. Každý displej má vlastní pracovní profil. Klíč je device key. Nejdřív platí ruční volba v `%APPDATA%\Huerig\displays.txt`, pokud ten soubor existuje, jinak profil přiřazený ve Windows. **Vybrat profil** soubor jen uloží a načte. Přiřazení udělá až **Přiřadit profil**. **Znovu načíst** jen čte. **Nahrát kalibraci** u jednoho displeje zapíše rampu toho profilu jednou, a jen když se liší i po 8bitovém zaokrouhlení. **Přiřadit profil** nainstaluje původní bajty (`InstallColorProfile`) a nastaví je jako výchozí pro ten jeden displej. Chyba instalace začíná „Instalace profilu selhala“, chyba přiřazení „Přiřazení profilu selhalo“. Parser se do toho neplete. Dotaz i zápis WCS běží v krátkém procesu `huerig.exe --wcs-default` / `--wcs-query` / `--wcs-assign`, ať úniky z `WcsGetUsePerUserProfiles` a `WcsGetDefaultColorProfile` odejdou s ním. Shoda přiřazení je profile ID a velikost, ne název. Po úspěšném přiřazení se rampa jednou dorovná, protože Windows ji při asociaci umí smazat.
+<!-- agents-md:begin id=conventions -->
+## Code style & conventions
+- Rust edition 2024. Format with `cargo fmt`.
+- eframe 0.38, glow only. `App` uses `logic` and `ui`. `CentralPanel::show` takes `&mut Ui`.
+- Window strings go through `locale`. English is the default; Czech is optional.
+- Each display has its own working profile, keyed by device key. The Windows assignment is the default. A saved choice does not assign by itself.
+- `settings.json` fields: `language`, `names`, `exceptions`, `profiles`, `run_at_startup`, `tray_mode`, `tray_icons`, `watch_seconds`.
+- Do not read or migrate old `displays.txt`, `exceptions.txt`, or `settings.txt`.
+- ICC files are not reserialized. The parser reads `desc`, table `vcgt`, and profile ID.
+<!-- agents-md:end id=conventions -->
 
-Hlídání v `src/watch.rs` běží i se schovaným oknem, poprvé hned a pak každých 5 sekund. U každého displeje vrací `vcgt` jeho pracovního profilu, a jen při neshodě, včetně 8bitového zaokrouhlení. Chybějící profil na jednom monitoru hlídání druhého nezastaví. Přiřazení profilu se v periodě nemění. Dotaz WCS se opakuje jen když je okno otevřené, nejvýš jednou za minutu. Když ruční volba není a Windows mezitím přiřadily jiný soubor, pracovní profil se při tom dotazu vymění. Známé kalibrátory, `flux.exe`, `dccw.exe`, `dispcal.exe`/`dispwin.exe` a madVR (`madhcctrl.exe`, `madvr.exe` nebo okno `madHcNetQueueWindow`) zápis na dobu běhu zastaví. Další procesy jsou v `%APPDATA%\Huerig\exceptions.txt`, jeden název na řádek. `reset` na konci řádku po dobu běhu nastaví lineární rampu `i * 257` a po skončení procesu se vrátí `vcgt`. Okno má sekci Hlídání. U každého displeje ukazuje jeho profil, rampu a přiřazení. Společný blok jednoho profilu nahoře není. DDC tam není.
+<!-- agents-md:begin id=git -->
+## Git & PR workflow
+Default branch `master`. The first commit message is a short English sentence. Commit only when asked. Do not push unless asked.
+<!-- agents-md:end id=git -->
 
-U každého displeje jsou tři přepínače pro pohled očima: **Bez kalibrace** (lineární rampa `i * 257`), **Přehozené kanály** (červená s modrou) a **Převrácená kalibrace** (`65535 - hodnota`). Druhý stisk vrátí `vcgt`. Dokud test běží, hlídání rampu toho displeje nevrací. Výjimka s `reset` test ukončí a nastaví lineární rampu. **Nahrát kalibraci**, úspěšné **Přiřadit profil** a **Ukončit** kalibraci vrátí. Zavření okna do lišty test nechá běžet. Přiřazení profilu test nemění.
+<!-- agents-md:begin id=gotchas -->
+## Gotchas & hard-won lessons
+- eframe 0.38 shows the window after the first frame, even with `with_visible(false)`. Start with no eframe window. Create it only on **Open Huerig**, already visible, height fitted to collapsed content. **Settings** from the tray opens only the Settings window.
+- Set per-monitor DPI awareness before listing displays or creating the tray hover window. Without it, Windows scales the hover window and the first menu can show a virtualized resolution.
+- Tray hover sits above the taskbar. When the icon is in the overflow flyout, sit above that flyout (`TopLevelWindowForOverflowXamlIsland` on Windows 11, `NotifyIconOverflowWindow` on older Windows). Otherwise the popup covers the icon.
+- The tray right-click menu is modal. Hide the hover as soon as a mouse button goes down on the icon, before that menu opens. Otherwise the popup stays until the menu closes.
+- Ask WCS only in the short child process. Those calls leak handles.
+- Write the ramp only on mismatch, including 8-bit rounding. A running visual test holds the test ramp; watch re-applies that ramp until the test ends.
+- Snapshot tests need `-- --test-threads=1`. A sandbox `cargo test` can move `CARGO_TARGET_DIR` away from `d:\Dev\huerig\target`.
+- `cargo test` snapshot updates need `UPDATE_SNAPSHOTS=1`. Leave that unset for a normal run.
+<!-- agents-md:end id=gotchas -->
 
-Čtečka v `src/icc.rs` bere z hlavičky profile ID (offset 84) a z tagů jen `desc` (`textDescription`) a tabulkové `vcgt`. Ostatní tagy včetně `A2B0` přeskakuje. Soubor se znovu neserializuje. Ověřený profil: 654548 B, popis obsahuje `XYZLUT+MTX`, `vcgt` 3×256×16 bitů, první vzorek 0, poslední nad 60000.
+<!-- agents-md:begin id=security -->
+## Security & secrets
+No `.env` file. User settings live in `%APPDATA%\Huerig\settings.json` and are not committed. Do not copy that file into the repo.
+<!-- agents-md:end id=security -->
 
-Okno je eframe 0.38. `App` má `logic` a `ui`, ne `update`. `CentralPanel::show` bere `&mut Ui`. Závislosti: `eframe` 0.38 bez výchozích features, jen `default_fonts` a `glow` (wgpu by tahalo víc). `tray-icon` 0.28. Ikony jsou Phosphor přes `egui_phosphor_icons`; vydání 0.5.0 z crates.io chce egui 0.36, proto v `vendor/egui_phosphor_icons` leží tatáž verze napojená na egui 0.38. Při startu se fonty registrují `add_fonts`. Tlačítka mají regular ikonu, aktivní a chybový stav fill. Levé kliknutí nabídku neotevírá. Okno startuje skryté. `logic` běží i ve skrytém okně a žádá překreslení po 200 ms, aby se nabídka dotazovala. Zavření kořenového viewportu se ruší přes `CancelClose`, pokud tray existuje. `build_tray` vrací `Result<TrayIcon, String>`, protože chyby menu a ikony nejsou `tray_icon::Error`.
+<!-- agents-md:begin id=boundaries -->
+## Boundaries
+The most important section. Keep it current.
 
-Displeje jsou v `src/displays.rs`. `EnumDisplayMonitors` plus aktivní potomek z `EnumDisplayDevices` (příznaky active a attached). Jméno je popis z EDID v `HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY`, jinak `DeviceString`. Okno k tomu ukáže GDI zařízení, device key a plochu. Advanced Color jde přes `QueryDisplayConfig`: nejdřív typ 15 (`activeColorMode`, SDR / ACM / HDR), jinak typ 9 a bit `advancedColorEnabled`. Konstanty jsou ty opravené, ne staré 3 a 16.
+- ✅ **Always**: read the live code before changing it; build with `CARGO_TARGET_DIR=d:\Dev\huerig\target`; run `cargo test -- --test-threads=1`; put window text through `locale`.
+- ⚠️ **Ask first**: adding a dependency; starting stage 8 DDC; changing the `settings.json` schema; stopping a running `huerig.exe`.
+- 🚫 **Never**: Argyll or `dispwin`; measurement; reading old TXT config; adding `craft-libs`; opening the window during a build session; committing unless asked.
+<!-- agents-md:end id=boundaries -->
 
-Rampa se čte `CreateDC` + `GetDeviceGammaRamp` a hned `DeleteDC`. `vcgt` o 256 bodech se převede na 3×256×16 bitů (8bitový vzorek je `sample * 257`). Kratší tabulka, vzorec nebo chybějící tag se nesrovnává. Shoda na 8bitové mřížce `n * 257` (zaokrouhlení `(hodnota + 128) / 257`) je pořád stejná křivka: ovladač vrací jen 8 bitů a největší rozdíl je 128. Na tomhle počítači to tak vyšlo u LG ULTRAFINE (`\\.\DISPLAY1`) i LG Ultra HD (`\\.\DISPLAY2`), Advanced Color vypnuto. Přesná neshoda se vypisuje po kanálech. Rampa se srovnává s `vcgt` profilu toho displeje. „Jiný profil“ se ukáže, až je pracovní soubor jiný než ten, který má displej přiřazený ve Windows. Samo se přiřazení nepřepisuje.
+## Notes
+<!-- Human-owned. Anything you write here is never touched by re-runs of agents-md. -->
+- Next stage starts only when the maintainer asks. Stage 8 is DDC sliders (`dxva2`).
 
-Debug exe má desítky MB, protože je to neoptimalizovaný egui/winit/glow, ne kvůli čtečce. Zmenšování neřešit, dokud nebude release.
-
-Vzhled etapy 1 je výchozí tmavé egui. Craft (PhotoCraft a spol.) se nebere jako crate `craft-libs`. Později jen stejný jazyk: mřížka 4 px, kontroly 24 px, panely `#323232`, akcent `#378ef0`.
-
-## Etapa, která se sama nezačíná
-
-8. DDC posuvníky (`dxva2`).
-
-## Rozhodnutí, která už neotevírat
-
-Loader 3D LUT nepočítá. `A2B0` použije Windows, až je soubor přiřazený. DisplayCAL tenhle profil zahodí, protože `ICCProfile` parsuje celý soubor a jakákoli výjimka ve `_retrieve_profile_vcgt` profil smaže. Selektivní čtení to obchází.
-
-Ověření bez kolorimetru: WCS má jako výchozí tento soubor (velikost a profile ID, ne jen název) a GDI rampa sedí na `vcgt`. Při HDR nebo Advanced Color rampa obraz neřídí. Jestli aplikace sáhne po `A2B0` nebo po matici, nejde poznat. Tenhle soubor je XYZ LUT + matrix (typ X), ne přehozená matice.
-
-`GetDeviceGammaRamp` může běžet v hlavním procesu. Úniky handle jsou u `WcsGetDefaultColorProfile`, `GetICMProfile`, `EnumICMProfiles`, `WcsGetUsePerUserProfiles` a také u `SetDeviceGammaRamp`. WCS se ptát řidčeji a v krátkém procesu. Rampu zapisovat jen při neshodě. Trvalou proxy frontu z `mscms.py` nekopírovat.
-
-Výjimky procesů (etapa 6) jsou programy, které samy sahají na LUT: jiné kalibrátory, f.lux, `dccw.exe`, madVR, plus uživatelské výjimky. Nejsou to hry jako kategorie. Hlídají se procesy. Okna jen u madVR, pokud se k tomu dojde. Hotplug později přes `WM_DISPLAYCHANGE` a `QueryDisplayConfig`, ne poll oken.
-
-Týdenní kvótu tokenů agent nevidí a neumí si ji sám hlídat. Držet jedno: jedna etapa na sezení, DisplayCAL otevírat jen na konkrétní funkci.
-
-## Nástroje
-
-Rustup 1.29.3, rustc/cargo 1.100.1, host `stable-x86_64-pc-windows-msvc`. `link.exe` bere rustc přes vswhere (VS 2022 Community a VS 18 Build Tools). Winget po Build Tools psal, ať se restartuje PC. Prázdný crate i etapa 1 se slinkovaly bez restartu. `PATH` pro cargo: `%USERPROFILE%\.cargo\bin`.
+---
+<!-- Generated and maintained by agents-md (https://github.com/eugeniughelbur/agents-md).
+     Content INSIDE `agents-md:begin/end` markers is refreshed on re-run, unless you edited it:
+     an edited section is kept as you left it. Empty a section (keep its markers) to regenerate it.
+     Everything OUTSIDE the markers (including ## Notes) is yours and is preserved. -->
