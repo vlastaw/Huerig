@@ -124,25 +124,168 @@ pub fn assign(device_key: &str, profile: &Path) -> Report {
     let Some(file_name) = profile.file_name().and_then(|name| name.to_str()) else {
         return Report::InstallFailed("profile file name cannot be used".to_string());
     };
-    let (key, scope) = match open_scope(device_key) {
-        Ok(opened) => opened,
-        Err(code) => {
-            return Report::AssociateFailed(format!("cannot read the profile scope ({code})"));
-        }
+    let key = match writable_key(device_key) {
+        Ok(key) => key,
+        Err(error) => return Report::AssociateFailed(error),
     };
+    let scope = WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER;
+    if default_identity_matches(&key, scope, profile) {
+        return Report::Association(query(&key, profile));
+    }
+    if let Err(error) = replace_colliding_install(profile, file_name) {
+        return Report::InstallFailed(error);
+    }
     if let Err(code) = install_profile(profile) {
         return Report::InstallFailed(format!("Profile install failed ({code})"));
     }
-    if let Err(code) = associate(&key, scope, file_name) {
-        return Report::AssociateFailed(format!("Profile assignment failed ({code})"));
+    if let Err(error) = installed_identity_matches(profile, file_name) {
+        return Report::InstallFailed(error);
     }
-    if !is_default(&key, scope, file_name) {
-        let _ = disassociate(&key, scope, file_name);
-        if let Err(code) = associate(&key, scope, file_name) {
-            return Report::AssociateFailed(format!("Profile assignment failed ({code})"));
+    let previous = profile_name(&key, scope).ok().flatten();
+    if let Err(error) = make_default(&key, scope, file_name) {
+        restore_previous(&key, scope, previous.as_deref());
+        return Report::AssociateFailed(error);
+    }
+    match default_matches(&key, scope, file_name) {
+        Ok(true) => {
+            let association = query(&key, profile);
+            if association.bad() {
+                restore_previous(&key, scope, previous.as_deref());
+            }
+            Report::Association(association)
+        }
+        Ok(false) => {
+            restore_previous(&key, scope, previous.as_deref());
+            Report::Association(Association::Failed(
+                "Profile assignment was not confirmed".to_string(),
+            ))
+        }
+        Err(code) => Report::Association(Association::Failed(format!(
+            "assigned profile query failed ({code})"
+        ))),
+    }
+}
+
+fn restore_previous(device_key: &str, scope: i32, previous: Option<&str>) {
+    if let Some(name) = previous {
+        let _ = make_default(device_key, scope, &file_label(name));
+    }
+}
+
+fn writable_key(device_key: &str) -> Result<String, String> {
+    let mut last_error = "cannot read the profile scope (0)".to_string();
+    for key in key_forms(device_key) {
+        match enable_per_user(&key) {
+            Ok(()) => return Ok(key),
+            Err(error) => last_error = error,
         }
     }
-    Report::Association(query(&key, profile))
+    Err(last_error)
+}
+
+fn enable_per_user(device_key: &str) -> Result<(), String> {
+    let key = to_wide(device_key);
+    let mut per_user = 0i32;
+    let ok = unsafe { WcsGetUsePerUserProfiles(key.as_ptr(), CLASS_MONITOR, &mut per_user) };
+    if ok == 0 {
+        return Err(format!("cannot read the profile scope ({})", unsafe {
+            GetLastError()
+        }));
+    }
+    if per_user != 0 {
+        return Ok(());
+    }
+    #[cfg(test)]
+    {
+        panic!("test se pokusil zapnout uživatelské profily");
+    }
+    #[cfg(not(test))]
+    {
+        let ok = unsafe {
+            windows_sys::Win32::UI::ColorSystem::WcsSetUsePerUserProfiles(
+                key.as_ptr(),
+                CLASS_MONITOR,
+                1,
+            )
+        };
+        if ok == 0 {
+            Err(format!("cannot enable per-user profiles ({})", unsafe {
+                GetLastError()
+            }))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn default_identity_matches(device_key: &str, scope: i32, profile: &Path) -> bool {
+    let Ok(Some(name)) = profile_name(device_key, scope) else {
+        return false;
+    };
+    let resolved = resolve_installed(&name);
+    resolved.is_file() && profiles_match(profile, &resolved).unwrap_or(false)
+}
+
+fn replace_colliding_install(profile: &Path, file_name: &str) -> Result<(), String> {
+    let Some(directory) = color_directory() else {
+        return Ok(());
+    };
+    let installed = directory.join(file_name);
+    if !installed.is_file() {
+        return Ok(());
+    }
+    if same_path(profile, &installed) {
+        return Ok(());
+    }
+    match profiles_match(profile, &installed) {
+        Ok(true) => Ok(()),
+        Ok(false) => uninstall_profile(file_name).map_err(|code| {
+            format!("a different profile with this file name is already installed ({code})")
+        }),
+        Err(error) => Err(error),
+    }
+}
+
+fn installed_identity_matches(profile: &Path, file_name: &str) -> Result<(), String> {
+    let Some(directory) = color_directory() else {
+        return Ok(());
+    };
+    let installed = directory.join(file_name);
+    if !installed.is_file() {
+        return Err(format!("assigned profile {file_name} cannot be found"));
+    }
+    match profiles_match(profile, &installed) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("installed profile does not match the selected file".to_string()),
+        Err(error) => Err(error),
+    }
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+fn make_default(device_key: &str, scope: i32, file_name: &str) -> Result<(), String> {
+    if let Err(code) = associate(device_key, scope, file_name) {
+        return Err(format!("Profile assignment failed ({code})"));
+    }
+    match default_matches(device_key, scope, file_name) {
+        Ok(true) => Ok(()),
+        Ok(false) | Err(_) => {
+            let _ = disassociate(device_key, scope, file_name);
+            if let Err(code) = associate(device_key, scope, file_name) {
+                return Err(format!("Profile assignment failed ({code})"));
+            }
+            match default_matches(device_key, scope, file_name) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err("Profile assignment was not confirmed".to_string()),
+                Err(code) => Err(format!("assigned profile query failed ({code})")),
+            }
+        }
+    }
 }
 
 /// Handle `--wcs-query`, `--wcs-assign` and `--wcs-default`. Any other arguments belong to the tray.
@@ -238,7 +381,7 @@ fn identify(source: &Path, reported: &str) -> Association {
     };
     let resolved = resolve_installed(reported);
     match load_profile(&resolved) {
-        Ok(other) if same_identity(&source_info, &other) => Association::Same {
+        Ok(other) if same_identity(&source_info, &other, source, &resolved) => Association::Same {
             path: resolved.display().to_string(),
         },
         Ok(_) => Association::Other {
@@ -250,20 +393,50 @@ fn identify(source: &Path, reported: &str) -> Association {
     }
 }
 
-fn same_identity(source: &ProfileInfo, other: &ProfileInfo) -> bool {
+pub fn profiles_match(source: &Path, other: &Path) -> Result<bool, String> {
+    let source_info =
+        load_profile(source).map_err(|error| format!("cannot read the profile: {error}"))?;
+    let other_info = load_profile(other).map_err(|error| {
+        format!(
+            "assigned profile {} cannot be read: {error}",
+            other.display()
+        )
+    })?;
+    Ok(same_identity(&source_info, &other_info, source, other))
+}
+
+fn same_identity(
+    source: &ProfileInfo,
+    other: &ProfileInfo,
+    source_path: &Path,
+    other_path: &Path,
+) -> bool {
+    if source.profile_id == [0; 16] && other.profile_id == [0; 16] {
+        return files_equal(source_path, other_path);
+    }
     source.profile_id == other.profile_id && source.byte_len == other.byte_len
+}
+
+fn files_equal(left: &Path, right: &Path) -> bool {
+    match (std::fs::read(left), std::fs::read(right)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 fn resolve_installed(reported: &str) -> PathBuf {
     let direct = PathBuf::from(reported);
-    if direct.is_file() {
+    if direct.is_absolute() && direct.is_file() {
         return direct;
     }
     if let Some(directory) = color_directory() {
-        let installed = directory.join(reported);
+        let installed = directory.join(file_label(reported));
         if installed.is_file() {
             return installed;
         }
+    }
+    if direct.is_file() {
+        return direct;
     }
     direct
 }
@@ -290,17 +463,6 @@ fn default_name(device_key: &str) -> Result<Option<String>, u32> {
     } else {
         Err(last_error.unwrap_or(0))
     }
-}
-
-fn open_scope(device_key: &str) -> Result<(String, i32), u32> {
-    let mut last_error = 0u32;
-    for key in key_forms(device_key) {
-        match scope_for(&key) {
-            Ok(scope) => return Ok((key, scope)),
-            Err(code) => last_error = code,
-        }
-    }
-    Err(last_error)
 }
 
 fn scope_for(device_key: &str) -> Result<i32, u32> {
@@ -360,10 +522,11 @@ fn profile_name(device_key: &str, scope: i32) -> Result<Option<String>, u32> {
     }
 }
 
-fn is_default(device_key: &str, scope: i32, file_name: &str) -> bool {
+fn default_matches(device_key: &str, scope: i32, file_name: &str) -> Result<bool, u32> {
     match profile_name(device_key, scope) {
-        Ok(Some(name)) => file_label(&name).eq_ignore_ascii_case(file_name),
-        _ => false,
+        Ok(Some(name)) => Ok(file_label(&name).eq_ignore_ascii_case(file_name)),
+        Ok(None) => Ok(false),
+        Err(code) => Err(code),
     }
 }
 
@@ -416,7 +579,7 @@ fn disassociate(device_key: &str, scope: i32, file_name: &str) -> Result<(), u32
     #[cfg(test)]
     {
         let _ = (device_key, scope, file_name);
-        panic!("test se pokusil odebrat profil");
+        panic!("test se pokusil odebrat přiřazení profilu");
     }
     #[cfg(not(test))]
     {
@@ -427,6 +590,30 @@ fn disassociate(device_key: &str, scope: i32, file_name: &str) -> Result<(), u32
                 scope,
                 name.as_ptr(),
                 key.as_ptr(),
+            )
+        };
+        if ok == 0 {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn uninstall_profile(file_name: &str) -> Result<(), u32> {
+    #[cfg(test)]
+    {
+        let _ = file_name;
+        panic!("test se pokusil odinstalovat profil");
+    }
+    #[cfg(not(test))]
+    {
+        let name = to_wide(file_name);
+        let ok = unsafe {
+            windows_sys::Win32::UI::ColorSystem::UninstallColorProfileW(
+                ptr::null(),
+                name.as_ptr(),
+                1,
             )
         };
         if ok == 0 {
@@ -538,6 +725,25 @@ mod tests {
             "{}",
             association.label()
         );
+    }
+
+    #[test]
+    fn zero_profile_id_compares_file_bytes() {
+        let dir = std::env::temp_dir().join(format!("huerig-id-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let left = dir.join("a.icm");
+        let right = dir.join("b.icm");
+        let other = dir.join("c.icm");
+        let mut bytes = vec![0u8; 132];
+        bytes[..4].copy_from_slice(&132u32.to_be_bytes());
+        bytes[36..40].copy_from_slice(b"acsp");
+        std::fs::write(&left, &bytes).expect("left");
+        std::fs::write(&right, &bytes).expect("right");
+        bytes[40] = 1;
+        std::fs::write(&other, &bytes).expect("other");
+        assert!(profiles_match(&left, &right).expect("same copy"));
+        assert!(!profiles_match(&left, &other).expect("different bytes"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

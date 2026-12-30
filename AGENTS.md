@@ -53,6 +53,7 @@ Unit tests live in `src/` modules. Picture tests use `egui_kittest` and compare 
 - `src/icc.rs`: selective ICC read; `DEFAULT_PROFILE` is only for the reader test
 - `src/icons.rs`: tray and window pictures from `assets/`, recoloured in memory
 - `src/hover.rs`: tray hover window with display facts and coloured calibration status
+- `src/phonebox.rs`: PhoneBox client. Posts the watched-display list to `phonebox_url`. Failures are logged and ignored. Verbose second lines follow the green, yellow and red Settings checkboxes
 - `src/startup.rs`: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Huerig`
 - `assets/`: `icon.png`, `icon_tray.png`
 - `vendor/egui_phosphor_icons`: Phosphor icons built against egui 0.38
@@ -65,7 +66,7 @@ Unit tests live in `src/` modules. Picture tests use `egui_kittest` and compare 
 - eframe 0.38, glow only. `App` uses `logic` and `ui`. `CentralPanel::show` takes `&mut Ui`.
 - Window strings go through `locale`. English is the default; Czech is optional.
 - Each display has its own working profile, keyed by device key. The Windows assignment is the default. A saved choice does not assign by itself.
-- `settings.json` fields: `language`, `names`, `exceptions`, `profiles`, `run_at_startup`, `tray_mode`, `tray_icons`, `watch_seconds`.
+- `settings.json` fields: `language`, `names`, `exceptions`, `profiles`, `run_at_startup`, `tray_mode`, `tray_icons`, `watch_seconds`, `ignored`, `phonebox_push`, `phonebox_url`, `phonebox_verbose_green`, `phonebox_verbose_yellow`, `phonebox_verbose_red`.
 - Do not read or migrate old `displays.txt`, `exceptions.txt`, or `settings.txt`.
 - ICC files are not reserialized. The parser reads `desc`, table `vcgt`, and profile ID.
 <!-- agents-md:end id=conventions -->

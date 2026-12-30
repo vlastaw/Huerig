@@ -114,12 +114,16 @@ pub fn show(cards: Vec<TrayFact>, icon_x: i32, icon_y: i32, icon_w: i32, icon_h:
     let hwnd = hwnd_of(hwnd);
     let scale = scale_for(hwnd);
     let width = scale_px(WIDTH, scale);
-    let same_cards = {
+    let (same_cards, cards_changed, old_height) = {
         let state = HOVER.lock().expect("hover");
-        state.shown && state.cards == cards && state.width == width
+        (
+            state.shown && state.cards == cards && state.width == width,
+            state.cards != cards,
+            state.height,
+        )
     };
     let height = if same_cards {
-        HOVER.lock().expect("hover").height
+        old_height
     } else {
         {
             let mut state = HOVER.lock().expect("hover");
@@ -127,13 +131,11 @@ pub fn show(cards: Vec<TrayFact>, icon_x: i32, icon_y: i32, icon_w: i32, icon_h:
         }
         measure_height(hwnd, width, scale)
     };
-    let cards_changed = {
+    {
         let mut state = HOVER.lock().expect("hover");
-        let changed = state.cards != cards;
         state.cards = cards;
         state.icon = (icon_x, icon_y, icon_w, icon_h);
-        changed
-    };
+    }
     let (x, y) = place(
         icon_x,
         icon_y,

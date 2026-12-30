@@ -1,5 +1,5 @@
 //! English is the default interface language. Czech is an optional localization.
-//! Language, display names, exceptions and profile choices live in
+//! Language, display names, exceptions, profile choices and ignored displays live in
 //! `%APPDATA%\Huerig\settings.json`.
 
 use std::collections::HashMap;
@@ -66,6 +66,18 @@ pub struct Settings {
     pub tray_icons: HashMap<String, bool>,
     #[serde(default = "default_watch_seconds")]
     pub watch_seconds: u64,
+    #[serde(default)]
+    pub ignored: HashMap<String, bool>,
+    #[serde(default)]
+    pub phonebox_push: bool,
+    #[serde(default = "default_phonebox_url")]
+    pub phonebox_url: String,
+    #[serde(default)]
+    pub phonebox_verbose_green: bool,
+    #[serde(default = "default_true")]
+    pub phonebox_verbose_yellow: bool,
+    #[serde(default = "default_true")]
+    pub phonebox_verbose_red: bool,
 }
 
 fn default_language() -> String {
@@ -74,6 +86,14 @@ fn default_language() -> String {
 
 fn default_watch_seconds() -> u64 {
     5
+}
+
+fn default_phonebox_url() -> String {
+    "http://127.0.0.1:8765/".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Settings {
@@ -95,6 +115,12 @@ impl Settings {
             tray_mode: TrayMode::Single,
             tray_icons: HashMap::new(),
             watch_seconds: default_watch_seconds(),
+            ignored: HashMap::new(),
+            phonebox_push: false,
+            phonebox_url: default_phonebox_url(),
+            phonebox_verbose_green: false,
+            phonebox_verbose_yellow: true,
+            phonebox_verbose_red: true,
         }
     }
 
@@ -102,13 +128,40 @@ impl Settings {
         self.tray_icons.get(device_key).copied().unwrap_or(true)
     }
 
-    pub fn watch_seconds(&self) -> u64 {
-        if self.watch_seconds == 0 {
-            default_watch_seconds()
-        } else {
-            self.watch_seconds
-        }
+    pub fn display_ignored(&self, device_key: &str) -> bool {
+        self.ignored.get(device_key).copied().unwrap_or(false)
     }
+
+    pub fn watch_seconds(&self) -> u64 {
+        usable_watch_seconds(self.watch_seconds)
+    }
+
+    pub fn phonebox_url(&self) -> String {
+        usable_phonebox_url(&self.phonebox_url)
+    }
+}
+
+pub fn usable_phonebox_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        default_phonebox_url()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn usable_watch_seconds(seconds: u64) -> u64 {
+    if seconds == 0 || !interval_fits(seconds) {
+        default_watch_seconds()
+    } else {
+        seconds
+    }
+}
+
+pub fn interval_fits(seconds: u64) -> bool {
+    std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(seconds))
+        .is_some()
 }
 
 impl Default for Settings {
@@ -128,21 +181,64 @@ pub fn parse_settings(text: &str) -> Result<Settings, String> {
     serde_json::from_str(text).map_err(|error| format!("cannot read settings: {error}"))
 }
 
-pub fn load_settings() -> Settings {
-    let path = settings_path();
+pub struct LoadedSettings {
+    pub settings: Settings,
+    pub unreadable: Option<String>,
+}
+
+pub fn load_settings_checked() -> LoadedSettings {
+    load_settings_from(&settings_path())
+}
+
+pub fn load_settings_from(path: &std::path::Path) -> LoadedSettings {
     if !path.is_file() {
         let settings = Settings::first_run();
-        let _ = save_settings(&settings);
-        return settings;
+        let _ = save_settings_to(path, &settings);
+        return LoadedSettings {
+            settings,
+            unreadable: None,
+        };
     }
-    fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| parse_settings(&text).ok())
-        .unwrap_or_else(Settings::first_run)
+    match fs::read_to_string(path) {
+        Ok(text) => match parse_settings(&text) {
+            Ok(mut settings) => {
+                settings.watch_seconds = settings.watch_seconds();
+                settings.phonebox_url = settings.phonebox_url();
+                LoadedSettings {
+                    settings,
+                    unreadable: None,
+                }
+            }
+            Err(error) => LoadedSettings {
+                settings: Settings::first_run(),
+                unreadable: Some(error),
+            },
+        },
+        Err(error) => LoadedSettings {
+            settings: Settings::first_run(),
+            unreadable: Some(format!(
+                "{}: {error}",
+                text(Lang::En, "cannot read settings")
+            )),
+        },
+    }
 }
 
 pub fn save_settings(settings: &Settings) -> Result<(), String> {
-    let path = settings_path();
+    save_settings_to(&settings_path(), settings)
+}
+
+pub fn keep_unreadable_settings(path: &std::path::Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let bad = path.with_extension("json.bad");
+    fs::copy(path, &bad)
+        .map(|_| ())
+        .map_err(|error| format!("cannot keep the unreadable settings: {error}"))
+}
+
+pub fn save_settings_to(path: &std::path::Path, settings: &Settings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
             format!(
@@ -153,8 +249,53 @@ pub fn save_settings(settings: &Settings) -> Result<(), String> {
     }
     let body = serde_json::to_string_pretty(settings)
         .map_err(|error| format!("{}: {error}", text(settings.lang(), "cannot save settings")))?;
-    fs::write(&path, body)
-        .map_err(|error| format!("{}: {error}", text(settings.lang(), "cannot save settings")))
+    let tmp = path.with_extension("json.tmp");
+    {
+        use std::io::Write;
+        let mut file = fs::File::create(&tmp).map_err(|error| {
+            format!("{}: {error}", text(settings.lang(), "cannot save settings"))
+        })?;
+        file.write_all(body.as_bytes()).map_err(|error| {
+            format!("{}: {error}", text(settings.lang(), "cannot save settings"))
+        })?;
+        file.sync_all().map_err(|error| {
+            format!("{}: {error}", text(settings.lang(), "cannot save settings"))
+        })?;
+    }
+    replace_file(&tmp, path).map_err(|error| {
+        let _ = fs::remove_file(&tmp);
+        format!("{}: {error}", text(settings.lang(), "cannot save settings"))
+    })
+}
+
+fn replace_file(from: &std::path::Path, to: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let from_wide: Vec<u16> = from
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let to_wide: Vec<u16> = to
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe {
+        MoveFileExW(
+            from_wide.as_ptr(),
+            to_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error().to_string())
+    } else {
+        Ok(())
+    }
 }
 
 pub fn exceptions_text(exceptions: &[String]) -> String {
@@ -189,8 +330,17 @@ pub fn text(lang: Lang, english: &str) -> &str {
         "No profile is selected for this display." => "Profil toho displeje není vybraný.",
         "Open profile" => "Otevřít profil",
         "Load calibration" => "Nahrát kalibraci",
+        "Restore Windows display profile" => "Obnovit profil displeje z Windows",
         "Assign profile in Windows display settings" => {
             "Přiřadit profil v nastavení displeje Windows"
+        }
+        "Ignore" => "Ignorovat",
+        "This display is ignored." => "Tento displej je ignorovaný.",
+        "Clears the profile chosen in Huerig and uses the profile Windows assigns to this display. Windows assignment does not change." => {
+            "Smaže profil vybraný v Huerigu a použije profil, který má displej přiřazený ve Windows. Přiřazení ve Windows se tím nemění."
+        }
+        "No profile was chosen in Huerig for this display." => {
+            "Pro tento displej není v Huerigu vybraný profil."
         }
         "Opens an ICC file and loads it in Huerig. Windows assignment does not change." => {
             "Otevře soubor ICC a načte ho v Huerigu. Přiřazení ve Windows se nemění."
@@ -204,7 +354,7 @@ pub fn text(lang: Lang, english: &str) -> &str {
         "The profile for this display is not loaded." => "Profil toho displeje není načtený.",
         "Visual tests" => "Vizuální testy",
         "This is a visual verification test, not a measurement, not a permanent calibration change. To return to original settings, push the Restore calibration button." => {
-            "Toto je vizuální ověřovací test, ne měření a ne trvalá změna kalibrace. Pro návrat k původnímu nastavení stiskněte tlačítko Obnovit kalibraci."
+            "Toto je vizuální ověřovací test, ne měření ani trvalá změna kalibrace. Pro návrat k původnímu nastavení stiskněte tlačítko Obnovit kalibraci."
         }
         "Advanced Color is on, so the ramp may not drive the picture." => {
             "Advanced Color je zapnuté, rampa obraz nemusí řídit."
@@ -215,7 +365,7 @@ pub fn text(lang: Lang, english: &str) -> &str {
         }
         "Remove calibration" => "Odebrat kalibraci",
         "Weak red" => "Oslabená červená",
-        "Dimmed." => "Ztmavit.",
+        "Dimmed" => "Ztmavit",
         "Restore calibration" => "Obnovit kalibraci",
         "Temporarily shows the picture without the calibration curve, so you can compare it by eye." => {
             "Dočasně ukáže obraz bez kalibrační křivky, abyste rozdíl poznali očima."
@@ -230,13 +380,13 @@ pub fn text(lang: Lang, english: &str) -> &str {
             "Vrátí na tento displej kalibraci z profilu."
         }
         "Technical details" => "Technické podrobnosti",
-        "Matches profile." => "Profil sedí.",
-        "Matches profile after 8-bit rounding." => "Profil sedí po 8bitovém zaokrouhlení.",
+        "Matches profile." => "Odpovídá profilu.",
+        "Matches profile after 8-bit rounding." => "Odpovídá profilu po 8bitovém zaokrouhlení.",
         "Driver returns 8 bits only, but after rounding the calibration curve is considered matching." => {
             "Ovladač vrací jen 8 bitů, po zaokrouhlení se ale kalibrační křivka považuje za shodnou."
         }
         "Does not match profile!" => "Profil nesedí!",
-        "Windows is using this profile" => "Windows používají tento profil",
+        "Windows is using this profile" => "Windows tento profil používají",
         "Assignment is loading." => "Přiřazení se načítá.",
         "mode unknown" => "režim nejde zjistit",
         "GDI device" => "GDI zařízení",
@@ -253,10 +403,10 @@ pub fn text(lang: Lang, english: &str) -> &str {
         }
         "Custom name" => "Vlastní název",
         "Exceptions" => "Výjimky",
-        "While a listed process is running, Huerig leaves the display ramp alone. A line ending with reset sets the image without calibration until that process exits. Write one process name per line." => {
-            "Dokud běží uvedený proces, Huerig rampu displeje nepřepisuje. Řádek končící reset nastaví po dobu běhu procesu obraz bez kalibrace. Jeden název procesu na řádek."
+        "While a listed process is running, Huerig leaves the display in its current state and does not restore calibration.\nA line may end with reset, for example \"file.exe reset\". While that process is running, Huerig removes the calibration.\nWhen every listed process has exited, Huerig resumes watching and restoring calibration.\nWrite one process name per line." => {
+            "Dokud běží některý z uvedených procesů, Huerig nechá displej v aktuálním stavu a kalibraci neobnovuje.\nŘádek může končit slovem reset, například \"file.exe reset\". Dokud běží některý takový proces, Huerig kalibraci resetuje na neutrální (efektivně stav bez kalibrace).\nAž skončí všechny uvedené procesy, Huerig kalibraci znovu hlídá a v případě potřeby obnovuje.\nZadávejte jeden název procesu na řádek."
         }
-        "Mismatch:" => "Neshoda:",
+        "Mismatch:" => "Odchylka:",
         "Calibration loaded." => "Kalibrace nahrána.",
         "Add default processes" => "Přidat výchozí procesy",
         "Save" => "Uložit",
@@ -266,6 +416,15 @@ pub fn text(lang: Lang, english: &str) -> &str {
         "Quit" => "Ukončit",
         "Calibration check interval (seconds)" => "Interval kontroly kalibrace (vteřiny)",
         "Run on Windows startup" => "Spouštět po startu Windows",
+        "PhoneBox Pushed value widget support" => "Podpora widgetu PhoneBox Pushed value",
+        "PhoneBox URL" => "PhoneBox URL",
+        "Key" => "Klíč:",
+        "Copy" => "Kopírovat",
+        "Style: List" => "Styl: List",
+        "Display verbose calibration status" => "Zobrazit podrobný stav kalibrace",
+        "Green" => "Zelená",
+        "Yellow" => "Žlutá",
+        "Red" => "Červená",
         "Single status bar icon" => "Jedna ikona v oznamovací oblasti",
         "Per-display status bar icons" => "Ikona pro každý displej",
         "Show a status bar icon for this display" => {
@@ -275,20 +434,36 @@ pub fn text(lang: Lang, english: &str) -> &str {
         "off" => "vypnuto",
         "on, the ramp does not drive the picture" => "zapnuto, rampa obraz neřídí",
         "unknown" => "nejde zjistit",
-        "Matches profile" => "Profil sedí",
+        "Matches profile" => "Odpovídá profilu",
         "mismatch" => "neshoda",
         "match" => "shoda",
         "largest deviation" => "největší odchylka",
         "at point" => "v bodu",
         "Windows is using a different profile:" => "Windows používají jiný profil:",
         "No profile is assigned." => "Není přiřazený žádný profil.",
+        "HDR is on, the ramp is not written." => "HDR je zapnuté, rampa se nezapisuje.",
+        "the display changed, calibration was not written" => {
+            "displej se změnil, kalibrace se nezapsala"
+        }
+        "the profile changed and cannot be read" => "profil se změnil a nejde přečíst",
+        "the short process timed out" => "krátký proces vypršel",
+        "profile dialog failed" => "dialog profilu selhal",
+        "profile path is too long" => "cesta k profilu je příliš dlouhá",
+        "Profile assignment was not confirmed" => "Přiřazení profilu nebylo potvrzeno",
+        "the profile has more than one vcgt" => "profil má více než jednu vcgt",
         "Calibration not checked." => "Kalibrace ještě nebyla zkontrolována.",
-        "Calibration applied." => "Kalibrace je použitá.",
-        "Calibrations applied." => "Kalibrace jsou použité.",
+        "Calibration applied." => "Kalibrace se používá.",
+        "Calibrations applied." => "Kalibrace se používají.",
         "Calibration restored." => "Kalibrace byla vrácena.",
         "Calibrations restored." => "Kalibrace byly vráceny.",
         "No display has a loaded profile. Huerig is not checking the calibration." => {
             "Žádný displej nemá načtený profil. Huerig kalibraci nekontroluje."
+        }
+        "All displays are ignored. Huerig is not checking the calibration." => {
+            "Všechny displeje jsou ignorované. Huerig kalibraci nekontroluje."
+        }
+        "Settings could not be read. Saving will replace the damaged file." => {
+            "Nastavení nešlo přečíst. Uložení poškozený soubor nahradí."
         }
         "Calibration not applied, blocked by process:" => {
             "Kalibrace není použitá, blokuje ji proces:"
@@ -326,17 +501,17 @@ pub fn text(lang: Lang, english: &str) -> &str {
         "the test cannot start," => "test nejde spustit,",
         "profile is not loaded" => "profil není načtený",
         "Calibration already matches, nothing was written." => {
-            "Kalibrace už sedí, zápis se neprovedl."
+            "Kalibrace byla správná, znovu se nezapisovala."
         }
-        "No visual test applied." => "Žádný vizuální test neběží.",
+        "No visual test applied." => "Neprobíhá žádný vizuální test.",
         "Visual test ON: Display image in default, calibration not loaded." => {
-            "Vizuální test ZAPNUTÝ: Obraz je výchozí, kalibrace není nahraná."
+            "Probíhá vizuální test: Obraz je výchozí, kalibrace není nahraná."
         }
         "Visual test ON: Red channel tuned down, calibration shifted on purpose." => {
-            "Vizuální test ZAPNUTÝ: Červený kanál je oslabený, kalibrace je záměrně posunutá."
+            "Probíhá vizuální test: Červený kanál je oslabený, kalibrace je záměrně posunutá."
         }
         "Visual test ON: Image dimmed, calibration shifted on purpose." => {
-            "Vizuální test ZAPNUTÝ: Obraz je ztmavený, kalibrace je záměrně posunutá."
+            "Probíhá vizuální test: Obraz je ztmavený, kalibrace je záměrně posunutá."
         }
         "saved profile is missing:" => "uložený profil chybí:",
         "vcgt is a formula, the ramp is not compared" => "vcgt je vzorec, rampu s ním nesrovnávám",
@@ -348,6 +523,16 @@ pub fn text(lang: Lang, english: &str) -> &str {
         "cannot create the Huerig folder" => "složku Huerig nejde založit",
         "cannot save settings" => "nastavení nejde uložit",
         "cannot read settings" => "nastavení nejde přečíst",
+        "cannot enable per-user profiles" => "uživatelské profily nejdou zapnout",
+        "a different profile with this file name is already installed" => {
+            "profil se stejným názvem souboru už je nainstalovaný a má jiný obsah"
+        }
+        "installed profile does not match the selected file" => {
+            "nainstalovaný profil neodpovídá vybranému souboru"
+        }
+        "cannot keep the unreadable settings" => "poškozené nastavení nejde odložit",
+        "the profile file is too large" => "soubor profilu je příliš velký",
+        "EnumDisplayMonitors failed" => "EnumDisplayMonitors selhalo",
         "cannot write the startup entry" => "položku spuštění nejde zapsat",
         "cannot remove the startup entry" => "položku spuštění nejde smazat",
         "cannot open the startup key" => "klíč spuštění nejde otevřít",
@@ -417,6 +602,12 @@ pub fn say(lang: Lang, english: &str) -> String {
     if exact != english || lang == Lang::En {
         return exact.to_string();
     }
+    if let Some(rest) = english.strip_prefix("Calibration is not fully applied. ")
+        && rest.ends_with(" display mismatch.")
+        && !rest.contains(',')
+    {
+        return "Některý z displejů není správně kalibrován.".to_string();
+    }
     const PREFIXES: &[(&str, &str)] = &[
         (
             "Calibration not applied, blocked by processes: ",
@@ -447,7 +638,7 @@ pub fn say(lang: Lang, english: &str) -> String {
         ("the test cannot start, ", "test nejde spustit, "),
         (
             "Windows is using this profile. ",
-            "Windows používají tento profil. ",
+            "Windows tento profil používají. ",
         ),
         (
             "The tray icon could not be created: ",
@@ -481,11 +672,37 @@ pub fn say(lang: Lang, english: &str) -> String {
             "cannot read the profile scope ",
             "nejde zjistit rozsah profilů ",
         ),
+        (
+            "cannot enable per-user profiles ",
+            "uživatelské profily nejdou zapnout ",
+        ),
+        (
+            "a different profile with this file name is already installed ",
+            "profil se stejným názvem souboru už je nainstalovaný a má jiný obsah ",
+        ),
+        (
+            "EnumDisplayMonitors failed ",
+            "EnumDisplayMonitors selhalo ",
+        ),
+        (
+            "cannot keep the unreadable settings: ",
+            "poškozené nastavení nejde odložit: ",
+        ),
+        (
+            "the profile file is too large ",
+            "soubor profilu je příliš velký ",
+        ),
         ("unknown process reply: ", "neznámá odpověď procesu: "),
         ("header says ", "hlavička říká "),
         (
             "cannot read the process list ",
             "seznam procesů nejde přečíst ",
+        ),
+        ("profile dialog failed ", "dialog profilu selhal "),
+        ("settings saved, ", "nastavení je uložené, "),
+        (
+            "Calibration is not fully applied. ",
+            "Kalibrace není použitá úplně. ",
         ),
         ("SetDeviceGammaRamp for ", "SetDeviceGammaRamp pro "),
         ("GetDeviceGammaRamp for ", "GetDeviceGammaRamp pro "),
@@ -499,7 +716,7 @@ pub fn say(lang: Lang, english: &str) -> String {
     ];
     for (english_prefix, czech_prefix) in PREFIXES {
         if let Some(rest) = english.strip_prefix(english_prefix) {
-            let rest = rest
+            let rest = say(lang, rest)
                 .replace(
                     "calibration controlled by system.",
                     text(lang, "calibration controlled by system."),
@@ -508,11 +725,22 @@ pub fn say(lang: Lang, english: &str) -> String {
                     "calibrations controlled by system.",
                     text(lang, "calibrations controlled by system."),
                 )
-                .replace(" and ", " a ");
+                .replace(" and ", " a ")
+                .replace(" display mismatch", " neshoda displeje")
+                .replace(" display not checked.", " displej nezkontrolován.")
+                .replace(" not checked.", " nezkontrolováno.");
             return format!("{czech_prefix}{rest}");
         }
     }
-    english.to_string()
+    english
+        .replace(
+            "display identity is missing or not unique",
+            "identita displeje chybí nebo není jedinečná",
+        )
+        .replace(
+            "cannot read the ramp, reset skipped",
+            "rampu nejde přečíst, reset se přeskočil",
+        )
 }
 
 #[cfg(test)]
@@ -535,17 +763,65 @@ mod tests {
         assert_eq!(Settings::first_run().tray_mode, TrayMode::Single);
         assert_eq!(Settings::first_run().watch_seconds(), 5);
         assert!(Settings::first_run().tray_icon_on("DISPLAY\\GSM\\0002"));
+        assert!(!Settings::first_run().display_ignored("DISPLAY\\GSM\\0002"));
+        assert!(!Settings::first_run().phonebox_push);
+        assert_eq!(
+            Settings::first_run().phonebox_url(),
+            "http://127.0.0.1:8765/"
+        );
+        assert!(!Settings::first_run().phonebox_verbose_green);
+        assert!(Settings::first_run().phonebox_verbose_yellow);
+        assert!(Settings::first_run().phonebox_verbose_red);
         let loaded = parse_settings(r#"{"language":"en"}"#).expect("defaults");
+        assert!(!loaded.phonebox_push);
+        assert_eq!(loaded.phonebox_url(), "http://127.0.0.1:8765/");
+        assert!(!loaded.phonebox_verbose_green);
+        assert!(loaded.phonebox_verbose_yellow);
+        assert!(loaded.phonebox_verbose_red);
+        assert!(!loaded.display_ignored("DISPLAY\\GSM\\0002"));
         assert!(!loaded.run_at_startup);
         assert_eq!(loaded.tray_mode, TrayMode::Single);
         assert_eq!(loaded.watch_seconds(), 5);
+        assert_eq!(usable_watch_seconds(0), 5);
+        assert_eq!(usable_watch_seconds(12), 12);
+        assert_eq!(usable_watch_seconds(u64::MAX), 5);
         assert_eq!(text(Lang::Cs, "Settings"), "Nastavení");
         assert_eq!(text(Lang::En, "Settings"), "Settings");
+        assert_eq!(text(Lang::Cs, "Style: List"), "Styl: List");
+        assert_eq!(
+            say(
+                Lang::Cs,
+                "Calibration is not fully applied. 1 display mismatch."
+            ),
+            "Některý z displejů není správně kalibrován."
+        );
+        assert_eq!(text(Lang::Cs, "Matches profile"), "Odpovídá profilu");
+        assert_eq!(text(Lang::Cs, "Matches profile."), "Odpovídá profilu.");
         assert!(
             Settings::first_run()
                 .exceptions
                 .iter()
                 .any(|name| name == "flux.exe")
         );
+    }
+
+    #[test]
+    fn damaged_json_is_unreadable_and_missing_file_is_first_run() {
+        let dir = std::env::temp_dir().join(format!("huerig-settings-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let missing = dir.join("missing.json");
+        let _ = fs::remove_file(&missing);
+        let first = load_settings_from(&missing);
+        assert!(first.unreadable.is_none());
+        assert_eq!(first.settings.watch_seconds(), 5);
+        let damaged = dir.join("damaged.json");
+        fs::write(&damaged, "{not json").expect("write");
+        let loaded = load_settings_from(&damaged);
+        assert!(loaded.unreadable.is_some());
+        let kept = fs::read_to_string(&damaged).expect("kept");
+        assert_eq!(kept, "{not json");
+        let _ = fs::remove_file(&missing);
+        let _ = fs::remove_file(&damaged);
+        let _ = fs::remove_dir(&dir);
     }
 }

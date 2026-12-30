@@ -91,7 +91,13 @@ pub fn format_profile_id(id: &[u8; 16]) -> String {
         .join(" ")
 }
 
+const MAX_PROFILE_BYTES: u64 = 32 * 1024 * 1024;
+
 pub fn load_profile(path: &Path) -> Result<ProfileInfo, String> {
+    let meta = fs::metadata(path).map_err(|error| format!("cannot read the file: {error}"))?;
+    if meta.len() > MAX_PROFILE_BYTES {
+        return Err("the profile file is too large".to_string());
+    }
     let data = fs::read(path).map_err(|error| format!("cannot read the file: {error}"))?;
     let mut info = parse_profile(&data)?;
     info.path = path.display().to_string();
@@ -124,8 +130,18 @@ pub fn parse_profile(data: &[u8]) -> Result<ProfileInfo, String> {
         return Err("the tag table is truncated".to_string());
     }
 
+    let bound = if declared >= 132 && declared <= data.len() {
+        declared
+    } else {
+        data.len()
+    };
+    if table_end > bound {
+        return Err("the tag table is truncated".to_string());
+    }
+
     let mut description = None;
     let mut vcgt = Vcgt::Missing;
+    let mut saw_vcgt = false;
     for index in 0..tag_count {
         let entry = 132 + index * 12;
         let signature = &data[entry..entry + 4];
@@ -135,7 +151,7 @@ pub fn parse_profile(data: &[u8]) -> Result<ProfileInfo, String> {
             continue;
         }
         let end = offset.checked_add(size).ok_or("tag offset overflowed")?;
-        if offset < 128 || end > data.len() || size < 8 {
+        if offset < 128 || end > bound || size < 8 {
             return Err(format!(
                 "tag {} points outside the file",
                 tag_name(signature)
@@ -143,8 +159,13 @@ pub fn parse_profile(data: &[u8]) -> Result<ProfileInfo, String> {
         }
         let tag = &data[offset..end];
         if signature == b"desc" {
-            description = Some(parse_desc(tag)?);
+            description = Some(
+                parse_desc(tag).unwrap_or_else(|_| "(profile has no description)".to_string()),
+            );
+        } else if saw_vcgt {
+            return Err("the profile has more than one vcgt".to_string());
         } else {
+            saw_vcgt = true;
             vcgt = parse_vcgt(tag)?;
         }
     }
@@ -159,12 +180,20 @@ pub fn parse_profile(data: &[u8]) -> Result<ProfileInfo, String> {
 }
 
 fn parse_desc(tag: &[u8]) -> Result<String, String> {
-    if &tag[..4] != b"desc" {
-        return Err(format!(
-            "description type is {}, expected desc",
-            tag_name(&tag[..4])
-        ));
+    if tag.len() < 8 {
+        return Err("description tag is truncated".to_string());
     }
+    match &tag[..4] {
+        b"desc" => parse_desc_ascii(tag),
+        b"mluc" => parse_mluc(tag),
+        other => Err(format!(
+            "description type is {}, expected desc",
+            tag_name(other)
+        )),
+    }
+}
+
+fn parse_desc_ascii(tag: &[u8]) -> Result<String, String> {
     if tag.len() < 12 {
         return Err("description tag is truncated".to_string());
     }
@@ -172,13 +201,70 @@ fn parse_desc(tag: &[u8]) -> Result<String, String> {
     if count == 0 {
         return Ok(String::new());
     }
-    let end = 12 + count;
+    let end = 12usize
+        .checked_add(count)
+        .ok_or("description text runs past the end of the tag")?;
     if end > tag.len() {
         return Err("description text runs past the end of the tag".to_string());
     }
     let bytes = &tag[12..end];
     let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
     Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn parse_mluc(tag: &[u8]) -> Result<String, String> {
+    if tag.len() < 16 {
+        return Err("description tag is truncated".to_string());
+    }
+    let count = u32_at(tag, 8) as usize;
+    let record_size = u32_at(tag, 12) as usize;
+    if count == 0 {
+        return Ok(String::new());
+    }
+    if record_size < 12 {
+        return Err("description tag is truncated".to_string());
+    }
+    let records_end = 16usize
+        .checked_add(
+            count
+                .checked_mul(record_size)
+                .ok_or("description text runs past the end of the tag")?,
+        )
+        .ok_or("description text runs past the end of the tag")?;
+    if records_end > tag.len() {
+        return Err("description text runs past the end of the tag".to_string());
+    }
+    let mut chosen = None;
+    for index in 0..count {
+        let at = 16 + index * record_size;
+        let language = u16_at(tag, at);
+        let country = u16_at(tag, at + 2);
+        let length = u32_at(tag, at + 4) as usize;
+        let offset = u32_at(tag, at + 8) as usize;
+        let end = offset
+            .checked_add(length)
+            .ok_or("description text runs past the end of the tag")?;
+        if end > tag.len() || length % 2 != 0 {
+            return Err("description text runs past the end of the tag".to_string());
+        }
+        let text = utf16be(&tag[offset..end]);
+        if language == u16::from_be_bytes(*b"en") && country == u16::from_be_bytes(*b"US") {
+            return Ok(text);
+        }
+        if chosen.is_none() {
+            chosen = Some(text);
+        }
+    }
+    chosen.ok_or_else(|| "description tag is truncated".to_string())
+}
+
+fn utf16be(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 fn parse_vcgt(tag: &[u8]) -> Result<Vcgt, String> {
@@ -194,12 +280,10 @@ fn parse_vcgt(tag: &[u8]) -> Result<Vcgt, String> {
     match u32_at(tag, 8) {
         0 => parse_vcgt_table(tag),
         1 => {
-            if tag.len() < 14 {
+            if tag.len() < 48 {
                 return Err("vcgt formula is truncated".to_string());
             }
-            Ok(Vcgt::Formula {
-                channels: u16_at(tag, 12),
-            })
+            Ok(Vcgt::Formula { channels: 3 })
         }
         other => Err(format!("unknown vcgt kind {other}")),
     }
@@ -217,8 +301,13 @@ fn parse_vcgt_table(tag: &[u8]) -> Result<Vcgt, String> {
             "vcgt table has channels {channels}, points {entry_count}, size {entry_size}"
         ));
     }
-    let sample_bytes = channels as usize * entry_count as usize * entry_size as usize;
-    let data_end = 18 + sample_bytes;
+    let sample_bytes = (channels as usize)
+        .checked_mul(entry_count as usize)
+        .and_then(|count| count.checked_mul(entry_size as usize))
+        .ok_or("vcgt samples run past the end of the tag")?;
+    let data_end = 18usize
+        .checked_add(sample_bytes)
+        .ok_or("vcgt samples run past the end of the tag")?;
     if data_end > tag.len() {
         return Err("vcgt samples run past the end of the tag".to_string());
     }
@@ -376,5 +465,71 @@ mod tests {
         data[at..at + 4].copy_from_slice(signature);
         data[at + 4..at + 8].copy_from_slice(&(offset as u32).to_be_bytes());
         data[at + 8..at + 12].copy_from_slice(&(size as u32).to_be_bytes());
+    }
+
+    #[test]
+    fn reads_an_mluc_description_and_keeps_the_curve() {
+        let mut profile = fixture();
+        let text: Vec<u8> = "Panel"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_be_bytes())
+            .collect();
+        let mut mluc = vec![0u8; 28];
+        mluc[..4].copy_from_slice(b"mluc");
+        mluc[8..12].copy_from_slice(&1u32.to_be_bytes());
+        mluc[12..16].copy_from_slice(&12u32.to_be_bytes());
+        mluc[16..18].copy_from_slice(b"en");
+        mluc[18..20].copy_from_slice(b"US");
+        mluc[20..24].copy_from_slice(&(text.len() as u32).to_be_bytes());
+        mluc[24..28].copy_from_slice(&28u32.to_be_bytes());
+        mluc.extend_from_slice(&text);
+        while mluc.len() % 4 != 0 {
+            mluc.push(0);
+        }
+        let desc_offset = u32::from_be_bytes(profile[136..140].try_into().unwrap()) as usize;
+        let old_len = u32::from_be_bytes(profile[140..144].try_into().unwrap()) as usize;
+        profile.splice(desc_offset..desc_offset + old_len, mluc.iter().copied());
+        let shift = mluc.len() as i32 - old_len as i32;
+        let vcgt_offset = u32::from_be_bytes(profile[148..152].try_into().unwrap()) as i32 + shift;
+        profile[148..152].copy_from_slice(&(vcgt_offset as u32).to_be_bytes());
+        let junk_offset = u32::from_be_bytes(profile[160..164].try_into().unwrap()) as i32 + shift;
+        profile[160..164].copy_from_slice(&(junk_offset as u32).to_be_bytes());
+        let size = profile.len() as u32;
+        profile[..4].copy_from_slice(&size.to_be_bytes());
+        profile[140..144].copy_from_slice(&(mluc.len() as u32).to_be_bytes());
+        let info = parse_profile(&profile).expect("mluc");
+        assert_eq!(info.description, "Panel");
+        assert!(matches!(info.vcgt, Vcgt::Table { .. }));
+    }
+
+    #[test]
+    fn unread_description_does_not_drop_the_curve() {
+        let mut profile = fixture();
+        let desc_offset = u32::from_be_bytes(profile[136..140].try_into().unwrap()) as usize;
+        profile[desc_offset..desc_offset + 4].copy_from_slice(b"xxxx");
+        let info = parse_profile(&profile).expect("curve remains");
+        assert_eq!(info.description, "(profile has no description)");
+        assert!(matches!(info.vcgt, Vcgt::Table { .. }));
+    }
+
+    #[test]
+    fn second_vcgt_is_rejected() {
+        let mut profile = fixture();
+        profile[156..160].copy_from_slice(b"vcgt");
+        let error = parse_profile(&profile).expect_err("two vcgt");
+        assert!(error.contains("more than one vcgt"));
+    }
+
+    #[test]
+    fn formula_vcgt_always_has_three_channels() {
+        let mut tag = vec![0u8; 48];
+        tag[..4].copy_from_slice(b"vcgt");
+        tag[8..12].copy_from_slice(&1u32.to_be_bytes());
+        tag[12..16].copy_from_slice(&0x0002_3333u32.to_be_bytes());
+        match parse_vcgt(&tag).expect("formula") {
+            Vcgt::Formula { channels } => assert_eq!(channels, 3),
+            other => panic!("expected formula, got {other:?}"),
+        }
+        assert!(parse_vcgt(&tag[..20]).is_err());
     }
 }

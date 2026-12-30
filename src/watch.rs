@@ -9,11 +9,13 @@ use std::collections::HashSet;
 
 use crate::displays::AdvancedColor;
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE, LPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW};
+use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
 
 const MADVR_CLASS: &str = "madHcNetQueueWindow";
 
@@ -76,6 +78,12 @@ pub struct StatusDisplay {
     pub color: AdvancedColor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayResult {
+    pub ramp_ok: bool,
+    pub skipped: bool,
+}
+
 pub fn unchecked() -> Status {
     Status {
         text: "Calibration not checked.".to_string(),
@@ -89,7 +97,9 @@ pub fn status_line(
     displays: &[StatusDisplay],
     wrote: usize,
     watched: usize,
+    skipped: usize,
     error: Option<&str>,
+    results: Vec<DisplayResult>,
 ) -> Status {
     if let Some(error) = error {
         return Status {
@@ -126,6 +136,27 @@ pub fn status_line(
             text,
             tone: Tone::Warn,
             mark: Mark::Warn,
+        };
+    }
+    let failed = results
+        .iter()
+        .filter(|item| !item.ramp_ok && !item.skipped)
+        .count();
+    let unchecked = results.iter().filter(|item| item.skipped).count() + skipped;
+    if failed > 0 || (unchecked > 0 && results.iter().any(|item| item.ramp_ok)) {
+        let text = if failed > 0 && unchecked > 0 {
+            format!(
+                "Calibration is not fully applied. {failed} display mismatch, {unchecked} not checked."
+            )
+        } else if failed > 0 {
+            format!("Calibration is not fully applied. {failed} display mismatch.")
+        } else {
+            format!("Calibration is not fully applied. {unchecked} display not checked.")
+        };
+        return Status {
+            text,
+            tone: Tone::Bad,
+            mark: Mark::Error,
         };
     }
     if watched == 0 {
@@ -359,8 +390,12 @@ pub fn add_missing_defaults(lines: &[String]) -> Vec<String> {
     next
 }
 
-/// A linear exception wins over a pause. madVR's window counts as a pause.
-pub fn matching(running: &HashSet<String>, madvr_window: bool, rules: &[Rule]) -> Vec<Active> {
+/// A linear exception wins over a pause. madVR's window uses the remaining madVR rule.
+pub fn matching(
+    running: &HashSet<String>,
+    madvr_window: MadvrWindow,
+    rules: &[Rule],
+) -> Vec<Active> {
     let mut linear = Vec::new();
     let mut paused = Vec::new();
     for rule in rules {
@@ -377,20 +412,44 @@ pub fn matching(running: &HashSet<String>, madvr_window: bool, rules: &[Rule]) -
             paused.push(active);
         }
     }
+    if madvr_window == MadvrWindow::Open
+        && let Some(rule) = madvr_rule(rules)
+        && !running.contains("madvr.exe")
+        && !running.contains("madhcctrl.exe")
+    {
+        let active = Active {
+            name: "madVR".to_string(),
+            kind: rule.kind,
+        };
+        if rule.kind == Kind::Linear {
+            linear.push(active);
+        } else {
+            paused.push(active);
+        }
+    }
     if !linear.is_empty() {
         return linear;
     }
-    if madvr_window
-        && !paused
-            .iter()
-            .any(|active| active.name.eq_ignore_ascii_case("madvr") || active.name == "madVR")
-    {
-        paused.push(Active {
-            name: "madVR".to_string(),
-            kind: Kind::Pause,
-        });
-    }
     paused
+}
+
+pub fn madvr_rule(rules: &[Rule]) -> Option<&Rule> {
+    let mut found = None;
+    for rule in rules {
+        if rule.name == "madvr.exe" || rule.name == "madhcctrl.exe" {
+            if rule.kind == Kind::Linear {
+                return Some(rule);
+            }
+            if found.is_none() {
+                found = Some(rule);
+            }
+        }
+    }
+    found
+}
+
+pub fn madvr_watch_enabled(rules: &[Rule]) -> bool {
+    madvr_rule(rules).is_some()
 }
 
 pub fn order_of(blocked: &[Active]) -> Order {
@@ -414,44 +473,47 @@ pub fn process_names() -> Result<HashSet<String>, String> {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..PROCESSENTRY32W::default()
         };
-        if Process32FirstW(snapshot, &mut entry) != 0 {
-            loop {
-                names.insert(wide_to_string(&entry.szExeFile).to_lowercase());
-                entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-                if Process32NextW(snapshot, &mut entry) == 0 {
-                    break;
+        if Process32FirstW(snapshot, &mut entry) == 0 {
+            let code = GetLastError();
+            CloseHandle(snapshot);
+            if code == ERROR_NO_MORE_FILES {
+                return Ok(names);
+            }
+            return Err(format!("cannot read the process list ({code})"));
+        }
+        loop {
+            names.insert(wide_to_string(&entry.szExeFile).to_lowercase());
+            entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+            if Process32NextW(snapshot, &mut entry) == 0 {
+                let code = GetLastError();
+                CloseHandle(snapshot);
+                if code == ERROR_NO_MORE_FILES {
+                    return Ok(names);
                 }
+                return Err(format!("cannot read the process list ({code})"));
             }
         }
-        CloseHandle(snapshot);
-        Ok(names)
     }
 }
 
-pub fn madvr_window_open() -> bool {
-    let mut found = false;
-    unsafe {
-        EnumWindows(Some(find_madvr), &mut found as *mut bool as LPARAM);
-    }
-    found
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MadvrWindow {
+    Open,
+    Closed,
+    Unknown,
 }
 
-unsafe extern "system" fn find_madvr(
-    hwnd: windows_sys::Win32::Foundation::HWND,
-    data: LPARAM,
-) -> i32 {
-    let mut buffer = [0u16; 64];
-    let length = unsafe { GetClassNameW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
-    if length > 0 {
-        let name = String::from_utf16_lossy(&buffer[..length as usize]);
-        if name == MADVR_CLASS {
-            unsafe {
-                *(data as *mut bool) = true;
-            }
-            return 0;
-        }
+pub fn madvr_window_open() -> MadvrWindow {
+    let class: Vec<u16> = MADVR_CLASS
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let hwnd = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
+    if hwnd.is_null() {
+        MadvrWindow::Closed
+    } else {
+        MadvrWindow::Open
     }
-    1
 }
 
 fn wide_to_string(value: &[u16]) -> String {
@@ -474,7 +536,7 @@ mod tests {
         let mut running = HashSet::new();
         running.insert("flux.exe".to_string());
         running.insert("game.exe".to_string());
-        let blocked = matching(&running, false, &rules);
+        let blocked = matching(&running, MadvrWindow::Closed, &rules);
         assert_eq!(blocked.len(), 1);
         assert_eq!(blocked[0].kind, Kind::Linear);
         assert_eq!(blocked[0].name, "game.exe");
@@ -483,13 +545,23 @@ mod tests {
         running.clear();
         running.insert("flux.exe".to_string());
         running.insert("dccw.exe".to_string());
-        let paused = matching(&running, false, &rules);
+        let paused = matching(&running, MadvrWindow::Closed, &rules);
         assert_eq!(paused.len(), 2);
         assert_eq!(order_of(&paused), Order::Leave);
 
-        let madvr = matching(&HashSet::new(), true, &rules);
+        let madvr = matching(&HashSet::new(), MadvrWindow::Open, &rules);
         assert_eq!(madvr[0].name, "madVR");
         assert_eq!(order_of(&[]), Order::Restore);
+    }
+
+    #[test]
+    fn madvr_window_is_ignored_when_its_rules_are_gone() {
+        let rules = rules_from_lines(&["dccw.exe".to_string()]);
+        assert!(matching(&HashSet::new(), MadvrWindow::Open, &rules).is_empty());
+        let linear = rules_from_lines(&["madvr.exe reset".to_string()]);
+        let blocked = matching(&HashSet::new(), MadvrWindow::Open, &linear);
+        assert_eq!(blocked[0].kind, Kind::Linear);
+        assert_eq!(order_of(&blocked), Order::Linear);
     }
 
     #[test]
@@ -498,7 +570,7 @@ mod tests {
         let rules = rules_from_lines(&lines);
         let mut running = HashSet::new();
         running.insert("flux.exe".to_string());
-        assert!(matching(&running, false, &rules).is_empty());
+        assert!(matching(&running, MadvrWindow::Closed, &rules).is_empty());
     }
 
     #[test]
@@ -524,23 +596,106 @@ mod tests {
             color: AdvancedColor::Off,
         };
         assert_eq!(
-            status_line(&[], &[display.clone()], 0, 1, None).text,
+            status_line(
+                &[],
+                &[display.clone()],
+                0,
+                1,
+                0,
+                None,
+                vec![DisplayResult {
+                    ramp_ok: true,
+                    skipped: false
+                }]
+            )
+            .text,
             "Calibration applied."
         );
         assert_eq!(
-            status_line(&[], &[display.clone()], 1, 1, None).text,
+            status_line(
+                &[],
+                &[display.clone()],
+                1,
+                1,
+                0,
+                None,
+                vec![DisplayResult {
+                    ramp_ok: true,
+                    skipped: false
+                }]
+            )
+            .text,
             "Calibration restored."
         );
+        let mixed = status_line(
+            &[],
+            &[display.clone()],
+            0,
+            2,
+            0,
+            None,
+            vec![
+                DisplayResult {
+                    ramp_ok: true,
+                    skipped: false,
+                },
+                DisplayResult {
+                    ramp_ok: false,
+                    skipped: false,
+                },
+            ],
+        );
+        assert_eq!(mixed.tone, Tone::Bad);
+        assert!(mixed.text.contains("not fully applied"));
         let paused = Active {
             name: "flux.exe".to_string(),
             kind: Kind::Pause,
         };
         assert!(
-            status_line(&[paused], &[display], 0, 1, None)
+            status_line(&[paused], &[display.clone()], 0, 1, 0, None, Vec::new())
                 .text
                 .contains("flux.exe")
         );
-        assert_eq!(status_line(&[], &[], 0, 0, Some("chyba")).tone, Tone::Bad);
+        let blocked_mismatch = status_line(
+            &[Active {
+                name: "flux.exe".to_string(),
+                kind: Kind::Pause,
+            }],
+            &[display.clone()],
+            0,
+            1,
+            0,
+            None,
+            vec![DisplayResult {
+                ramp_ok: false,
+                skipped: false,
+            }],
+        );
+        assert_eq!(blocked_mismatch.tone, Tone::Warn);
+        assert!(blocked_mismatch.text.contains("flux.exe"));
+        let hdr = StatusDisplay {
+            name: "LG ULTRAFINE".to_string(),
+            gdi: r"\\.\DISPLAY1".to_string(),
+            color: AdvancedColor::On("HDR"),
+        };
+        let hdr_status = status_line(
+            &[],
+            &[hdr],
+            0,
+            1,
+            0,
+            None,
+            vec![DisplayResult {
+                ramp_ok: false,
+                skipped: false,
+            }],
+        );
+        assert_eq!(hdr_status.tone, Tone::Warn);
+        assert!(hdr_status.text.contains("HDR"));
+        assert_eq!(
+            status_line(&[], &[], 0, 0, 0, Some("chyba"), Vec::new()).tone,
+            Tone::Bad
+        );
         assert_eq!(unchecked().text, "Calibration not checked.");
     }
 
@@ -553,6 +708,12 @@ mod tests {
             .and_then(|name| name.to_str())
             .expect("nazev");
         assert!(names.contains(&own.to_lowercase()), "v seznamu chybí {own}");
-        let _ = madvr_window_open();
+        assert_ne!(madvr_window_open(), MadvrWindow::Unknown);
+    }
+
+    #[test]
+    fn process_list_error_is_not_an_empty_success() {
+        let names = process_names().expect("procesy");
+        assert!(!names.is_empty());
     }
 }

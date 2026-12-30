@@ -45,6 +45,11 @@ pub struct ListedDisplay {
     pub top: i32,
     pub width: i32,
     pub height: i32,
+    /// Work area of this monitor, without the taskbar. Pixels.
+    pub work_left: i32,
+    pub work_top: i32,
+    pub work_width: i32,
+    pub work_height: i32,
     /// Current mode width in pixels. 0 when the mode query failed.
     pub mode_width: i32,
     /// Current mode height in pixels. 0 when the mode query failed.
@@ -203,11 +208,38 @@ pub fn expected_ramp(vcgt: &Vcgt) -> Result<[[u16; RAMP_LEN]; 3], String> {
 }
 
 /// A real mismatch and an 8-bit rounding both get one write of the full curve.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn ramp_needs_write(verdict: &RampVerdict) -> bool {
-    matches!(
-        verdict,
-        RampVerdict::Mismatch { .. } | RampVerdict::MatchQuantized { .. }
-    )
+    ramp_needs_write_kept(verdict, false)
+}
+
+/// After the one full write, an 8-bit curve that the driver kept is left alone.
+pub fn ramp_needs_write_kept(verdict: &RampVerdict, quantized_kept: bool) -> bool {
+    match verdict {
+        RampVerdict::Mismatch { .. } => true,
+        RampVerdict::MatchQuantized { .. } => !quantized_kept,
+        _ => false,
+    }
+}
+
+/// Confirmed HDR: GDI writes are undefined. ACM: the ramp does not drive the picture.
+pub fn hdr_blocks_writes(color: AdvancedColor) -> bool {
+    matches!(color, AdvancedColor::On("HDR"))
+}
+
+pub fn auto_writes_blocked(color: AdvancedColor) -> bool {
+    matches!(color, AdvancedColor::On(_))
+}
+
+pub fn curve_token(ramp: &[[u16; RAMP_LEN]; 3]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for channel in ramp {
+        for sample in channel {
+            hash ^= u64::from(*sample);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    hash
 }
 
 /// After a write, an exact curve and an 8-bit curve that the driver kept are both success.
@@ -233,12 +265,21 @@ pub fn compare_ramp(expected: &[[u16; RAMP_LEN]; 3], actual: &[[u16; RAMP_LEN]; 
 ///
 /// `vcgt_for` receives the device key. `None` means this display has no profile
 /// to compare. An error is shown as a skipped comparison.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn inspect_displays(
+    vcgt_for: impl Fn(&str) -> Result<Option<Vcgt>, String>,
+) -> Result<Vec<DisplayStatus>, String> {
+    inspect_listed(list_displays()?, vcgt_for)
+}
+
+/// Same comparison as `inspect_displays`, using a snapshot already listed in this check.
+pub fn inspect_listed(
+    listed: Vec<ListedDisplay>,
     vcgt_for: impl Fn(&str) -> Result<Option<Vcgt>, String>,
 ) -> Result<Vec<DisplayStatus>, String> {
     let color = advanced_color_by_device();
     let mut status = Vec::new();
-    for mut listed in list_displays()? {
+    for mut listed in listed {
         let found = color
             .iter()
             .find(|(device, _, _)| device.eq_ignore_ascii_case(&listed.gdi_device));
@@ -296,6 +337,10 @@ pub fn list_displays() -> Result<Vec<ListedDisplay>, String> {
             top: monitor.top,
             width: monitor.width,
             height: monitor.height,
+            work_left: monitor.work_left,
+            work_top: monitor.work_top,
+            work_width: monitor.work_width,
+            work_height: monitor.work_height,
             mode_width,
             mode_height,
             bits_per_channel,
@@ -319,8 +364,37 @@ struct MonitorInfo {
     top: i32,
     width: i32,
     height: i32,
+    work_left: i32,
+    work_top: i32,
     work_width: i32,
     work_height: i32,
+}
+
+/// Scale of the monitor that contains this physical point. 1.0 when DPI is unknown.
+pub fn monitor_scale_at(x: i32, y: i32) -> f32 {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    let point = POINT { x, y };
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_null() {
+        return 1.0;
+    }
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    let ok = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    if ok != 0 || dpi_x == 0 {
+        1.0
+    } else {
+        dpi_x as f32 / 96.0
+    }
+}
+
+/// System DPI scale. 1.0 when the query fails.
+pub fn system_scale() -> f32 {
+    let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() };
+    if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
 }
 
 /// Work area of the primary monitor, without the taskbar. Pixels.
@@ -355,7 +429,7 @@ fn enumerate_monitors() -> Result<Vec<MonitorInfo>, String> {
         )
     };
     if ok == 0 {
-        return Err(format!("EnumDisplayMonitors selhalo ({})", unsafe {
+        return Err(format!("EnumDisplayMonitors failed ({})", unsafe {
             GetLastError()
         }));
     }
@@ -384,6 +458,8 @@ fn enumerate_monitors() -> Result<Vec<MonitorInfo>, String> {
             top: rect.top,
             width: rect.right - rect.left,
             height: rect.bottom - rect.top,
+            work_left: work.left,
+            work_top: work.top,
             work_width: work.right - work.left,
             work_height: work.bottom - work.top,
         });
@@ -441,22 +517,45 @@ pub fn linear_ramp() -> [[u16; RAMP_LEN]; 3] {
 }
 
 /// Write `vcgt` once when the current ramp is not the full curve, then read it back.
-pub fn apply_ramp_once(gdi_device: &str, vcgt: &Vcgt) -> Result<RampWrite, String> {
+pub fn apply_ramp_kept(
+    gdi_device: &str,
+    vcgt: &Vcgt,
+    quantized_kept: bool,
+) -> Result<AppliedRamp, String> {
     let expected = expected_ramp(vcgt)?;
     apply_curve(
         gdi_device,
         &expected,
+        quantized_kept,
         "after the write the ramp still does not match vcgt",
     )
 }
 
 /// Write a linear ramp once, while a reset exception is running.
-pub fn apply_linear_once(gdi_device: &str) -> Result<RampWrite, String> {
+pub fn apply_linear_kept(gdi_device: &str, quantized_kept: bool) -> Result<AppliedRamp, String> {
     apply_curve(
         gdi_device,
         &linear_ramp(),
+        quantized_kept,
         "after the write the linear ramp does not match",
     )
+}
+
+pub fn apply_saved_ramp(
+    gdi_device: &str,
+    ramp: &[[u16; RAMP_LEN]; 3],
+) -> Result<RampWrite, String> {
+    apply_curve(
+        gdi_device,
+        ramp,
+        false,
+        "after the write the saved ramp does not match",
+    )
+    .map(|applied| applied.write)
+}
+
+pub fn current_ramp(gdi_device: &str) -> Result<[[u16; RAMP_LEN]; 3], String> {
+    read_ramp(gdi_device)
 }
 
 /// A temporary ramp the user turns on to see the difference by eye.
@@ -530,28 +629,40 @@ pub fn visual_ramp(test: VisualTest, vcgt: &Vcgt) -> Result<[[u16; RAMP_LEN]; 3]
 }
 
 /// Write one visual-test ramp when the current curve is not already that ramp.
-pub fn apply_visual_once(
+pub fn apply_visual_kept(
     gdi_device: &str,
     test: VisualTest,
     vcgt: &Vcgt,
-) -> Result<RampWrite, String> {
+    quantized_kept: bool,
+) -> Result<AppliedRamp, String> {
     let expected = visual_ramp(test, vcgt)?;
     apply_curve(
         gdi_device,
         &expected,
+        quantized_kept,
         "after the write the test ramp does not match",
     )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedRamp {
+    pub write: RampWrite,
+    pub verdict: RampVerdict,
 }
 
 fn apply_curve(
     gdi_device: &str,
     expected: &[[u16; RAMP_LEN]; 3],
+    quantized_kept: bool,
     still_wrong: &str,
-) -> Result<RampWrite, String> {
+) -> Result<AppliedRamp, String> {
     let actual = read_ramp(gdi_device)?;
     let before = compare_ramp(expected, &actual);
-    if !ramp_needs_write(&before) {
-        return Ok(RampWrite::Already);
+    if !ramp_needs_write_kept(&before, quantized_kept) {
+        return Ok(AppliedRamp {
+            write: RampWrite::Already,
+            verdict: before,
+        });
     }
     write_ramp(gdi_device, expected)?;
     let after = read_ramp(gdi_device)?;
@@ -559,14 +670,10 @@ fn apply_curve(
     if !ramp_held(&verdict) {
         return Err(still_wrong.to_string());
     }
-    Ok(RampWrite::Written)
-}
-
-/// Read the current ramp and compare it with `vcgt`, without writing.
-pub fn loaded_ramp(gdi_device: &str, vcgt: &Vcgt) -> Result<RampVerdict, String> {
-    let expected = expected_ramp(vcgt)?;
-    let actual = read_ramp(gdi_device)?;
-    Ok(compare_ramp(&expected, &actual))
+    Ok(AppliedRamp {
+        write: RampWrite::Written,
+        verdict,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1142,10 +1249,12 @@ mod tests {
         let quantized = compare_ramp(&ramp, &actual);
         assert!(matches!(quantized, RampVerdict::MatchQuantized { .. }));
         assert!(ramp_needs_write(&quantized));
+        assert!(!ramp_needs_write_kept(&quantized, true));
         assert!(ramp_held(&quantized));
         actual[0][1] = 400;
         let mismatch = compare_ramp(&ramp, &actual);
         assert!(ramp_needs_write(&mismatch));
+        assert!(ramp_needs_write_kept(&mismatch, true));
         assert!(!ramp_held(&mismatch));
     }
 

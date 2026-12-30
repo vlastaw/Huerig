@@ -35,26 +35,16 @@ impl TrayTone {
     }
 }
 
-#[derive(Clone)]
 pub struct Pictures {
-    window: RgbaImage,
     tray: RgbaImage,
 }
 
 impl Pictures {
     pub fn load() -> Result<Self, String> {
+        let tray = decode(TRAY_PNG)?;
         Ok(Self {
-            window: decode(WINDOW_PNG)?,
-            tray: decode(TRAY_PNG)?,
+            tray: image::imageops::resize(&tray, TRAY_SIZE, TRAY_SIZE, FilterType::Triangle),
         })
-    }
-
-    pub fn window_rgba(&self) -> (u32, u32, Vec<u8>) {
-        (
-            self.window.width(),
-            self.window.height(),
-            self.window.as_raw().clone(),
-        )
     }
 
     pub fn single_tray(&self, tone: TrayTone) -> Result<(u32, u32, Vec<u8>), String> {
@@ -77,6 +67,11 @@ impl Pictures {
     }
 }
 
+pub fn window_rgba() -> Result<(u32, u32, Vec<u8>), String> {
+    let image = decode(WINDOW_PNG)?;
+    Ok((image.width(), image.height(), image.into_raw()))
+}
+
 fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
     image::load_from_memory(bytes)
         .map(|image| image.into_rgba8())
@@ -84,8 +79,12 @@ fn decode(bytes: &[u8]) -> Result<RgbaImage, String> {
 }
 
 fn tray_rgba(image: RgbaImage) -> (u32, u32, Vec<u8>) {
-    let scaled = image::imageops::resize(&image, TRAY_SIZE, TRAY_SIZE, FilterType::Triangle);
-    (TRAY_SIZE, TRAY_SIZE, scaled.into_raw())
+    if image.width() == TRAY_SIZE && image.height() == TRAY_SIZE {
+        (TRAY_SIZE, TRAY_SIZE, image.into_raw())
+    } else {
+        let scaled = image::imageops::resize(&image, TRAY_SIZE, TRAY_SIZE, FilterType::Triangle);
+        (TRAY_SIZE, TRAY_SIZE, scaled.into_raw())
+    }
 }
 
 #[derive(Clone, Copy)]
