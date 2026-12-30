@@ -37,6 +37,8 @@ Settings live in `%APPDATA%\Huerig\settings.json`.
 
 Bug fixes and small improvements are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
+Localizations are welcome. The pull request author should know the language and review any AI translation so the text makes sense.
+
 The maintainer reserves the right to decline pull requests that add large new features or change the architecture. Please keep those changes in a fork, so nobody spends time on a pull request that is unlikely to be merged.
 
 ## Roadmap
