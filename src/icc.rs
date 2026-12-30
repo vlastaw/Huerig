@@ -4,9 +4,12 @@
 use std::fs;
 use std::path::Path;
 
-/// Stored XYZ LUT + matrix profile used by the reader tests.
+/// Optional ICC file for tests that need a real profile. Unset on other machines.
 #[cfg(test)]
-pub const DEFAULT_PROFILE: &str = r"";
+pub fn test_profile_path() -> Option<std::path::PathBuf> {
+    let path = std::path::PathBuf::from(std::env::var_os("HUERIG_TEST_PROFILE")?);
+    path.is_file().then_some(path)
+}
 
 /// What the tray window shows about one profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -390,11 +393,10 @@ mod tests {
 
     #[test]
     fn reads_the_displaycal_xyzlut_profile_when_present() {
-        let path = Path::new(DEFAULT_PROFILE);
-        if !path.is_file() {
+        let Some(path) = test_profile_path() else {
             return;
-        }
-        let info = load_profile(path).expect("stored profile");
+        };
+        let info = load_profile(&path).expect("stored profile");
         assert!(
             info.description.contains("XYZLUT+MTX"),
             "{}",

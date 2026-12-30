@@ -22,7 +22,7 @@ How to format replies. The reader works in a terminal and finds dense walls of t
 
 <!-- agents-md:begin id=overview -->
 ## Overview
-Huerig is a Windows display utility in Rust, crate `huerig`. It assigns ICC profiles, loads `vcgt` into the GDI ramp, and watches that ramp. No measurement, no Argyll, no `dispwin`. Work proceeds in stages; do not start the next stage until he asks. Stage 8, DDC sliders, does not start on its own. Stage 9, the calibration graph and the comparison of the calibration-time record with sRGB, Adobe RGB, and Display P3, comes after DDC and also does not start on its own.
+Huerig is a Windows display utility in Rust, crate `huerig`. It assigns ICC profiles, loads `vcgt` into the GDI ramp, and watches that ramp. No measurement, no Argyll, no `dispwin`. Work proceeds in stages; do not start the next stage until the maintainer asks. Stage 8, DDC sliders, does not start on its own. Stage 9, the calibration graph and the comparison of the calibration-time record with sRGB, Adobe RGB, and Display P3, comes after DDC and also does not start on its own.
 <!-- agents-md:end id=overview -->
 
 <!-- agents-md:begin id=commands -->
@@ -50,7 +50,7 @@ Unit tests live in `src/` modules. Picture tests use `egui_kittest` and compare 
 - `src/watch.rs`: ramp watch and process exceptions. The interval is `watch_seconds` in settings, default 5
 - `src/wcs.rs`: short `--wcs-default` / `--wcs-query` / `--wcs-assign` process
 - `src/choice.rs`: saved profile versus the Windows assignment
-- `src/icc.rs`: selective ICC read; `DEFAULT_PROFILE` is only for the reader test
+- `src/icc.rs`: selective ICC read; `HUERIG_TEST_PROFILE` is an optional test-only ICC path
 - `src/icons.rs`: tray and window pictures from `assets/`, recoloured in memory
 - `src/hover.rs`: tray hover window with display facts and coloured calibration status
 - `src/phonebox.rs`: PhoneBox client. Posts the watched-display list to `phonebox_url`. Failures are logged and ignored. Verbose second lines follow the green, yellow and red Settings checkboxes

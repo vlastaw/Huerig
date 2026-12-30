@@ -1350,11 +1350,10 @@ mod tests {
 
     #[test]
     fn compares_the_stored_profile_without_writing() {
-        let path = std::path::Path::new(crate::icc::DEFAULT_PROFILE);
-        if !path.is_file() {
+        let Some(path) = crate::icc::test_profile_path() else {
             return;
-        }
-        let info = crate::icc::load_profile(path).expect("profil");
+        };
+        let info = crate::icc::load_profile(&path).expect("profil");
         let status = inspect_displays(|_| Ok(Some(info.vcgt.clone()))).expect("displeje");
         assert!(!status.is_empty());
         for display in &status {

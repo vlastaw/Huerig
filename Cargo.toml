@@ -1,7 +1,10 @@
 [package]
 name = "huerig"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
+description = "Windows tray utility that assigns ICC profiles and loads their calibration into the display."
+license = "MIT"
+repository = "https://github.com/vlastaw/Huerig"
 
 [dependencies]
 eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "glow"] }

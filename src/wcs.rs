@@ -715,11 +715,10 @@ mod tests {
 
     #[test]
     fn the_stored_profile_matches_its_own_bytes() {
-        let path = Path::new(crate::icc::DEFAULT_PROFILE);
-        if !path.is_file() {
+        let Some(path) = crate::icc::test_profile_path() else {
             return;
-        }
-        let association = identify(path, path.to_str().expect("cesta"));
+        };
+        let association = identify(&path, path.to_str().expect("cesta"));
         assert!(
             matches!(association, Association::Same { .. }),
             "{}",
@@ -748,14 +747,13 @@ mod tests {
 
     #[test]
     fn queries_attached_displays_without_installing() {
-        let path = Path::new(crate::icc::DEFAULT_PROFILE);
-        if !path.is_file() {
+        let Some(path) = crate::icc::test_profile_path() else {
             return;
-        }
+        };
         let displays = crate::displays::list_displays().expect("displeje");
         assert!(!displays.is_empty());
         for display in displays {
-            let association = query(&display.device_key, path);
+            let association = query(&display.device_key, &path);
             assert!(
                 !matches!(association, Association::Failed(_)),
                 "{}: {}",
