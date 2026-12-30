@@ -475,6 +475,7 @@ unsafe extern "system" fn collect_monitor(
 ) -> i32 {
     if data != 0 {
         unsafe {
+            // SAFETY: EnumDisplayMonitors passes the Vec<HMONITOR> pointer given to enumerate_monitors.
             let list = &mut *(data as *mut Vec<HMONITOR>);
             list.push(monitor);
         }
@@ -736,16 +737,20 @@ fn read_ramp(gdi_device: &str) -> Result<[[u16; RAMP_LEN]; 3], String> {
     }
     let mut ramp = [[0u16; RAMP_LEN]; 3];
     let ok = unsafe { GetDeviceGammaRamp(hdc, ramp.as_mut_ptr().cast()) };
+    let error = if ok == 0 {
+        Some(unsafe { GetLastError() })
+    } else {
+        None
+    };
     unsafe {
         DeleteDC(hdc);
     }
-    if ok == 0 {
-        return Err(format!(
-            "GetDeviceGammaRamp for {gdi_device} failed ({})",
-            unsafe { GetLastError() }
-        ));
+    match error {
+        Some(code) => Err(format!(
+            "GetDeviceGammaRamp for {gdi_device} failed ({code})"
+        )),
+        None => Ok(ramp),
     }
-    Ok(ramp)
 }
 
 pub(crate) fn point_count(lang: crate::locale::Lang, count: u16) -> String {

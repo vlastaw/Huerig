@@ -1542,12 +1542,19 @@ fn hide_identify_chrome(title: &str) {
 static IDENTIFY_OLD_PROCS: std::sync::Mutex<Vec<(isize, isize)>> =
     std::sync::Mutex::new(Vec::new());
 
+// The identify WNDPROC is an FFI callback. Recover a poisoned lock instead of
+// panicking across the Win32 boundary. The critical section only stores HWND
+// and WNDPROC values.
+fn identify_old_procs() -> std::sync::MutexGuard<'static, Vec<(isize, isize)>> {
+    IDENTIFY_OLD_PROCS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+}
+
 fn subclass_identify_nccalc(hwnd: windows_sys::Win32::Foundation::HWND) {
     let key = hwnd as isize;
     {
-        let old_procs = IDENTIFY_OLD_PROCS
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        let old_procs = identify_old_procs();
         if old_procs.iter().any(|(seen, _)| *seen == key) {
             return;
         }
@@ -1559,10 +1566,7 @@ fn subclass_identify_nccalc(hwnd: windows_sys::Win32::Foundation::HWND) {
             identify_nccalc_proc as *const () as isize,
         )
     };
-    IDENTIFY_OLD_PROCS
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .push((key, previous));
+    identify_old_procs().push((key, previous));
     unsafe {
         let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(
             hwnd,
@@ -1589,18 +1593,34 @@ unsafe extern "system" fn identify_nccalc_proc(
     if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_NCCALCSIZE && wparam != 0 {
         return 0;
     }
-    let old = IDENTIFY_OLD_PROCS
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .iter()
-        .find(|(seen, _)| *seen == hwnd as isize)
-        .map(|(_, previous)| *previous)
-        .unwrap_or(0);
+    let destroying = msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
+    let old = {
+        let mut old_procs = identify_old_procs();
+        let old = old_procs
+            .iter()
+            .find(|(seen, _)| *seen == hwnd as isize)
+            .map(|(_, previous)| *previous)
+            .unwrap_or(0);
+        if destroying {
+            old_procs.retain(|(seen, _)| *seen != hwnd as isize);
+        }
+        old
+    };
     if old == 0 {
         return unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam)
         };
     }
+    if destroying {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC,
+                old,
+            );
+        }
+    }
+    // SAFETY: `old` is the WNDPROC previously returned by SetWindowLongPtrW for this HWND.
     let old_proc: unsafe extern "system" fn(
         windows_sys::Win32::Foundation::HWND,
         u32,

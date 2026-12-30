@@ -500,7 +500,6 @@ pub fn process_names() -> Result<HashSet<String>, String> {
 pub enum MadvrWindow {
     Open,
     Closed,
-    Unknown,
 }
 
 pub fn madvr_window_open() -> MadvrWindow {
@@ -708,7 +707,7 @@ mod tests {
             .and_then(|name| name.to_str())
             .expect("nazev");
         assert!(names.contains(&own.to_lowercase()), "v seznamu chybí {own}");
-        assert_ne!(madvr_window_open(), MadvrWindow::Unknown);
+        let _ = madvr_window_open();
     }
 
     #[test]

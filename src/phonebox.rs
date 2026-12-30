@@ -92,7 +92,10 @@ impl Client {
     }
 
     /// POST a PhoneBox notification.
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "prepared PhoneBox client API; the display list does not send notifications yet"
+    )]
     pub async fn notify(&self, title: &str, text: &str, level: Option<&str>) -> Result<(), String> {
         let mut body = json!({
             "title": title,
@@ -277,6 +280,8 @@ pub fn displays_payload(
         }
         let visual = visual_tests.get(key).copied();
         let (status, tone) = ui::calibration_status_brief(display, visual, lang);
+        // value and level stay English: they are the PhoneBox widget contract.
+        // Localized calibration text goes on the verbose second line.
         let (value, level) = match tone {
             StatusTone::Good => ("OK", "ok"),
             StatusTone::Warn => ("Warning", "warn"),

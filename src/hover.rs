@@ -286,9 +286,11 @@ fn on_timer(hwnd: HWND) {
 }
 
 fn ensure_window() -> isize {
-    let mut state = HOVER.lock().expect("hover");
-    if state.hwnd != 0 {
-        return state.hwnd;
+    {
+        let state = HOVER.lock().expect("hover");
+        if state.hwnd != 0 {
+            return state.hwnd;
+        }
     }
     let class = wide(CLASS_NAME);
     let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -299,9 +301,9 @@ fn ensure_window() -> isize {
         lpszClassName: class.as_ptr(),
         ..Default::default()
     };
-    unsafe {
+    let hwnd = unsafe {
         RegisterClassW(&wnd);
-        state.hwnd = CreateWindowExW(
+        CreateWindowExW(
             WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             class.as_ptr(),
             class.as_ptr(),
@@ -314,11 +316,13 @@ fn ensure_window() -> isize {
             std::ptr::null_mut(),
             instance,
             std::ptr::null(),
-        ) as isize;
-        if state.hwnd != 0 {
-            set_alpha(hwnd_of(state.hwnd), 0);
-        }
+        ) as isize
+    };
+    if hwnd != 0 {
+        set_alpha(hwnd_of(hwnd), 0);
     }
+    let mut state = HOVER.lock().expect("hover");
+    state.hwnd = hwnd;
     state.hwnd
 }
 

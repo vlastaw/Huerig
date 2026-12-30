@@ -646,6 +646,7 @@ impl Runtime {
                             .as_ref()
                             .and_then(|profile| profile.as_ref().ok())
                             .is_some_and(|info| displays::expected_ramp(&info.vcgt).is_ok())
+                        && !displays::hdr_blocks_writes(display.status.advanced_color)
                 })
                 .map(|display| {
                     (
@@ -1312,16 +1313,6 @@ impl Runtime {
         } else {
             watch::MadvrWindow::Closed
         };
-        if madvr == watch::MadvrWindow::Unknown {
-            let error = "cannot read the process list (madVR window)".to_string();
-            self.watch_block = Some(error.clone());
-            self.watch = watch::Status {
-                text: error,
-                tone: Tone::Bad,
-                mark: watch::Mark::Error,
-            };
-            return;
-        }
         let blocked = watch::matching(&names, madvr, &rules);
         self.watch_block = if blocked.is_empty() {
             None
