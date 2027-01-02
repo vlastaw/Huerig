@@ -1,6 +1,6 @@
 [package]
 name = "huerig"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 description = "Windows tray utility that assigns ICC profiles and loads their calibration into the display."
 license = "MIT"
