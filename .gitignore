@@ -1,3 +1,7 @@
 /target
 **/tests/snapshots/**/*.diff.png
 **/tests/snapshots/**/*.new.png
+.agents/
+skills-lock.json
+.cursor/
+AGENTS.md
