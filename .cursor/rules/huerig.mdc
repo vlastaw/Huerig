@@ -1,8 +1,0 @@
----
-description: Přečti AGENTS.md. Huerig je Windows utilita v Rustu pro ICC a gamma rampu.
-alwaysApply: true
----
-
-# Huerig
-
-Přečti `AGENTS.md`. Windows utilita v Rustu: ICC profil, `vcgt` do GDI rampy, hlídání rampy. Bez měření, bez Argyllu, bez `dispwin`. Crate `huerig`.
