@@ -14,6 +14,7 @@ The pictures in this README are interface snapshots from the test suite, not mea
 - Lets you pick a working ICC profile for each display. The Windows assignment stays the default until you choose otherwise. Saving a choice does not assign the profile by itself.
 - Writes the profile calibration curve to the display when you ask, and only when the curve differs.
 - Watches the curve on a timer and puts it back if something else changed it.
+- Can show a Windows toast when calibration cannot be loaded, or when something else keeps changing the curve. Settings can turn those notices off.
 - Leaves HDR displays alone, because writing the curve there is not reliable.
 - Can pause while a listed program is running, or temporarily remove the calibration until that program exits.
 - Offers short visual checks: remove calibration, a weak red picture, or a dimmed picture. These are checks, not a new calibration.
