@@ -1,6 +1,6 @@
 //! PhoneBox client. Huerig only posts display status; PhoneBox is not queried.
 
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -142,6 +142,8 @@ enum Outcome {
 /// Background sender. HTTP runs off the tray and UI threads.
 pub struct Pusher {
     tx: Sender<Job>,
+    rx: Option<mpsc::Receiver<Job>>,
+    outcome_tx: Sender<Outcome>,
     outcomes: mpsc::Receiver<Outcome>,
     worker: Option<JoinHandle<()>>,
     last_ok: Option<(String, String)>,
@@ -151,25 +153,37 @@ pub struct Pusher {
 }
 
 impl Pusher {
-    /// Start the worker thread. A failed start leaves a pusher that only logs.
+    /// Prepare a pusher. The worker starts on the first enabled send.
     pub fn start() -> Self {
         let (tx, rx) = mpsc::channel();
         let (outcome_tx, outcomes) = mpsc::channel();
-        let worker = thread::Builder::new()
-            .name("huerig-phonebox".to_string())
-            .spawn(move || worker_loop(rx, outcome_tx))
-            .ok();
-        if worker.is_none() {
-            eprintln!("PhoneBox worker thread failed to start");
-        }
         Self {
             tx,
+            rx: Some(rx),
+            outcome_tx,
             outcomes,
-            worker,
+            worker: None,
             last_ok: None,
             in_flight: None,
             last_failed: false,
             was_enabled: false,
+        }
+    }
+
+    fn ensure_worker(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        let Some(rx) = self.rx.take() else {
+            return;
+        };
+        let outcome_tx = self.outcome_tx.clone();
+        self.worker = thread::Builder::new()
+            .name("huerig-phonebox".to_string())
+            .spawn(move || worker_loop(rx, outcome_tx))
+            .ok();
+        if self.worker.is_none() {
+            eprintln!("PhoneBox worker thread failed to start");
         }
     }
 
@@ -202,6 +216,7 @@ impl Pusher {
             return;
         }
         self.was_enabled = true;
+        self.ensure_worker();
         self.poll();
         let url = locale::usable_phonebox_url(url);
         let body = match serde_json::to_value(payload) {
@@ -244,9 +259,12 @@ impl Pusher {
     /// DELETE the display key, then stop the worker. Failures are ignored.
     pub fn shutdown(&mut self, enabled: bool, url: &str) {
         if enabled || self.was_enabled {
+            self.ensure_worker();
             self.queue_delete(url);
         }
-        let _ = self.tx.send(Job::Stop);
+        if self.worker.is_some() {
+            let _ = self.tx.send(Job::Stop);
+        }
         if let Some(worker) = self.worker.take() {
             let started = std::time::Instant::now();
             while !worker.is_finished() && started.elapsed() < SHUTDOWN_WAIT {
@@ -326,7 +344,7 @@ fn worker_loop(rx: mpsc::Receiver<Job>, outcomes: Sender<Outcome>) {
         }
     };
     loop {
-        match rx.recv_timeout(Duration::from_millis(200)) {
+        match rx.recv() {
             Ok(Job::Push { url, body }) => {
                 let encoded = body.to_string();
                 match runtime.block_on(push_displays(&url, &body)) {
@@ -344,9 +362,7 @@ fn worker_loop(rx: mpsc::Receiver<Job>, outcomes: Sender<Outcome>) {
                     eprintln!("{error}");
                 }
             }
-            Ok(Job::Stop) => break,
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            Ok(Job::Stop) | Err(_) => break,
         }
     }
 }

@@ -66,6 +66,9 @@ pub struct WindowView<'a> {
     pub phonebox_verbose_green_draft: &'a mut bool,
     pub phonebox_verbose_yellow_draft: &'a mut bool,
     pub phonebox_verbose_red_draft: &'a mut bool,
+    pub tray_notifications_draft: &'a mut bool,
+    pub tray_notify_failed_draft: &'a mut bool,
+    pub tray_notify_fight_draft: &'a mut bool,
     pub identify: bool,
     pub ignored: &'a HashMap<String, bool>,
     pub profiles: &'a HashMap<String, String>,
@@ -138,6 +141,7 @@ pub enum WindowAction {
     SaveSettings,
     CancelSettings,
     AddDefaultProcesses,
+    SampleNotification,
     Identify,
     DismissIdentify,
 }
@@ -1303,6 +1307,36 @@ pub fn paint_settings(ui: &mut egui::Ui, view: &mut WindowView<'_>) -> Option<Wi
                         ui.add_space(8.0);
                         ui.separator();
                         ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.label(icons::BELL.regular().color(ACCENT));
+                            ui.heading(locale::text(lang, "Tray notifications"));
+                        });
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            view.tray_notifications_draft,
+                            locale::text(lang, "Enable tray notifications"),
+                        );
+                        ui.add_enabled_ui(*view.tray_notifications_draft, |ui| {
+                            ui.checkbox(
+                                view.tray_notify_failed_draft,
+                                locale::text(lang, "Notify when calibration cannot be loaded"),
+                            );
+                            ui.checkbox(
+                                view.tray_notify_fight_draft,
+                                locale::text(lang, "Notify when calibration keeps changing"),
+                            );
+                        });
+                        ui.add_space(8.0);
+                        if ui
+                            .button(locale::text(lang, "Show sample notification"))
+                            .clicked()
+                        {
+                            action = Some(WindowAction::SampleNotification);
+                        }
+
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(12.0);
                         ui.heading(locale::text(lang, "Exceptions"));
                         ui.add_space(4.0);
                         let exceptions_label = ui.add(
@@ -1472,6 +1506,20 @@ fn hide_identify_chrome(title: &str) {
         windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(std::ptr::null(), wide.as_ptr())
     };
     if hwnd.is_null() {
+        return;
+    }
+    let mut pid = 0u32;
+    // SAFETY: `hwnd` is a live window handle from FindWindowW, and `pid` is a valid out pointer.
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid != std::process::id() {
+        return;
+    }
+    if identify_old_procs()
+        .iter()
+        .any(|(seen, _)| *seen == hwnd as isize)
+    {
         return;
     }
     subclass_identify_nccalc(hwnd);
@@ -1734,6 +1782,9 @@ mod tests {
         phonebox_verbose_green_draft: bool,
         phonebox_verbose_yellow_draft: bool,
         phonebox_verbose_red_draft: bool,
+        tray_notifications_draft: bool,
+        tray_notify_failed_draft: bool,
+        tray_notify_fight_draft: bool,
         identify: bool,
         ignored: HashMap<String, bool>,
         profiles: HashMap<String, String>,
@@ -1792,6 +1843,9 @@ mod tests {
                 phonebox_verbose_green_draft: false,
                 phonebox_verbose_yellow_draft: true,
                 phonebox_verbose_red_draft: true,
+                tray_notifications_draft: true,
+                tray_notify_failed_draft: true,
+                tray_notify_fight_draft: true,
                 identify: false,
                 ignored: HashMap::new(),
                 profiles: HashMap::new(),
@@ -1856,6 +1910,9 @@ mod tests {
                             phonebox_verbose_yellow_draft: &mut picture
                                 .phonebox_verbose_yellow_draft,
                             phonebox_verbose_red_draft: &mut picture.phonebox_verbose_red_draft,
+                            tray_notifications_draft: &mut picture.tray_notifications_draft,
+                            tray_notify_failed_draft: &mut picture.tray_notify_failed_draft,
+                            tray_notify_fight_draft: &mut picture.tray_notify_fight_draft,
                             identify: picture.identify,
                             ignored: &picture.ignored,
                             profiles: &picture.profiles,
@@ -1995,6 +2052,11 @@ mod tests {
         harness.get_by_label_contains("Save");
         harness.get_by_label_contains("Cancel");
         harness.get_by_label_contains("PhoneBox Pushed value widget support");
+        harness.get_by_label_contains("Tray notifications");
+        harness.get_by_label_contains("Enable tray notifications");
+        harness.get_by_label_contains("Notify when calibration cannot be loaded");
+        harness.get_by_label_contains("Notify when calibration keeps changing");
+        harness.get_by_label_contains("Show sample notification");
         harness.snapshot("settings_open");
     }
 

@@ -5,9 +5,13 @@
 //! madVR is detected by process name and by the `madHcNetQueueWindow` class.
 //! Windows are not enumerated for anything else.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use crate::displays::AdvancedColor;
+
+const FIGHT_WINDOW: Duration = Duration::from_secs(60);
+const FIGHT_COUNT: usize = 3;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE,
@@ -82,6 +86,74 @@ pub struct StatusDisplay {
 pub struct DisplayResult {
     pub ramp_ok: bool,
     pub skipped: bool,
+}
+
+/// One-shot watch toasts. A continuing problem is not announced again.
+#[derive(Debug, Default)]
+pub struct RampAlerts {
+    failed: HashSet<String>,
+    fight: HashSet<String>,
+    repairs: HashMap<String, VecDeque<Instant>>,
+}
+
+impl RampAlerts {
+    /// True the first time this display fails to keep the written ramp.
+    pub fn repair_failed(&mut self, key: &str) -> bool {
+        if self.failed.contains(key) {
+            return false;
+        }
+        self.failed.insert(key.to_string())
+    }
+
+    /// Record a successful rewrite. True on the third rewrite inside one minute.
+    pub fn repair_wrote(&mut self, key: &str, now: Instant) -> bool {
+        self.failed.remove(key);
+        let times = self.repairs.entry(key.to_string()).or_default();
+        prune(times, now);
+        times.push_back(now);
+        if times.len() < FIGHT_COUNT || self.fight.contains(key) {
+            return false;
+        }
+        self.fight.insert(key.to_string())
+    }
+
+    /// Drop toast state for a display that is ignored, in HDR, or gone.
+    pub fn clear(&mut self, key: &str) {
+        self.failed.remove(key);
+        self.fight.remove(key);
+        self.repairs.remove(key);
+    }
+
+    /// Drop toast state for displays that are no longer attached.
+    pub fn retain_attached<'a>(&mut self, keys: impl IntoIterator<Item = &'a str>) {
+        let keep: HashSet<&str> = keys.into_iter().collect();
+        self.failed.retain(|key| keep.contains(key.as_str()));
+        self.fight.retain(|key| keep.contains(key.as_str()));
+        self.repairs.retain(|key, _| keep.contains(key.as_str()));
+    }
+
+    /// The ramp already matched. Clear a finished incident so a later one can notify.
+    pub fn repair_held(&mut self, key: &str, now: Instant) {
+        self.failed.remove(key);
+        let Some(times) = self.repairs.get_mut(key) else {
+            self.fight.remove(key);
+            return;
+        };
+        prune(times, now);
+        if times.is_empty() {
+            self.repairs.remove(key);
+            self.fight.remove(key);
+        }
+    }
+}
+
+fn prune(times: &mut VecDeque<Instant>, now: Instant) {
+    while times
+        .front()
+        .is_some_and(|then| now.duration_since(*then) > FIGHT_WINDOW)
+    {
+        times.pop_front();
+    }
 }
 
 pub fn unchecked() -> Status {
@@ -570,6 +642,50 @@ mod tests {
         let mut running = HashSet::new();
         running.insert("flux.exe".to_string());
         assert!(matching(&running, MadvrWindow::Closed, &rules).is_empty());
+    }
+
+    #[test]
+    fn repair_failure_notifies_once_until_the_ramp_holds() {
+        let mut alerts = RampAlerts::default();
+        let now = Instant::now();
+        assert!(alerts.repair_failed("DISPLAY\\A"));
+        assert!(!alerts.repair_failed("DISPLAY\\A"));
+        alerts.repair_held("DISPLAY\\A", now);
+        assert!(alerts.repair_failed("DISPLAY\\A"));
+        alerts.clear("DISPLAY\\A");
+        assert!(alerts.repair_failed("DISPLAY\\A"));
+    }
+
+    #[test]
+    fn three_rewrites_in_a_minute_notify_once() {
+        let mut alerts = RampAlerts::default();
+        let start = Instant::now();
+        assert!(!alerts.repair_wrote("DISPLAY\\A", start));
+        assert!(!alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(10)));
+        assert!(alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(20)));
+        assert!(!alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn rewrites_outside_the_minute_do_not_count_as_a_fight() {
+        let mut alerts = RampAlerts::default();
+        let start = Instant::now();
+        assert!(!alerts.repair_wrote("DISPLAY\\A", start));
+        assert!(!alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(10)));
+        assert!(!alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(71)));
+    }
+
+    #[test]
+    fn a_quiet_minute_allows_the_fight_toast_again() {
+        let mut alerts = RampAlerts::default();
+        let start = Instant::now();
+        assert!(!alerts.repair_wrote("DISPLAY\\A", start));
+        assert!(!alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(5)));
+        assert!(alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(10)));
+        alerts.repair_held("DISPLAY\\A", start + Duration::from_secs(80));
+        assert!(!alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(81)));
+        assert!(!alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(86)));
+        assert!(alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(91)));
     }
 
     #[test]

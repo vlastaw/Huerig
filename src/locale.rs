@@ -78,6 +78,12 @@ pub struct Settings {
     pub phonebox_verbose_yellow: bool,
     #[serde(default = "default_true")]
     pub phonebox_verbose_red: bool,
+    #[serde(default = "default_true")]
+    pub tray_notifications: bool,
+    #[serde(default = "default_true")]
+    pub tray_notify_failed: bool,
+    #[serde(default = "default_true")]
+    pub tray_notify_fight: bool,
 }
 
 fn default_language() -> String {
@@ -121,6 +127,9 @@ impl Settings {
             phonebox_verbose_green: false,
             phonebox_verbose_yellow: true,
             phonebox_verbose_red: true,
+            tray_notifications: true,
+            tray_notify_failed: true,
+            tray_notify_fight: true,
         }
     }
 
@@ -565,6 +574,18 @@ pub fn text(lang: Lang, english: &str) -> &str {
         "after the write the ramp still does not match vcgt" => {
             "po zápisu rampa pořád nesedí na vcgt"
         }
+        "Calibration could not be loaded" => "Kalibraci se nepodařilo nahrát",
+        "Unable to load color calibration for display {}." => "Nelze nahrát kalibraci displeje {}.",
+        "Calibration keeps changing" => "Kalibrace se opakovaně mění",
+        "The calibration of {} was restored three times in one minute. Something else is probably repeatedly changing the calibration." => {
+            "Kalibrace displeje {} byla nahrána třikrát za poslední minutu, něco jiného ji však opakovaně mění."
+        }
+        "This is a sample tray notification." => "Toto je ukázkové oznámení.",
+        "Tray notifications" => "Systémová oznámení",
+        "Enable tray notifications" => "Zapnout systémová oznámení",
+        "Notify when calibration cannot be loaded" => "Upozornit, když kalibraci nelze nahrát",
+        "Notify when calibration keeps changing" => "Upozornit, když se kalibrace opakovaně mění",
+        "Show sample notification" => "Zobrazit ukázkové upozornění",
         "after the write the linear ramp does not match" => "po zápisu lineární rampa nesedí",
         "after the write the test ramp does not match" => "po zápisu testovací rampa nesedí",
         "missing device key, the choice is not saved" => "chybí device key, volba se neuloží",
@@ -772,12 +793,18 @@ mod tests {
         assert!(!Settings::first_run().phonebox_verbose_green);
         assert!(Settings::first_run().phonebox_verbose_yellow);
         assert!(Settings::first_run().phonebox_verbose_red);
+        assert!(Settings::first_run().tray_notifications);
+        assert!(Settings::first_run().tray_notify_failed);
+        assert!(Settings::first_run().tray_notify_fight);
         let loaded = parse_settings(r#"{"language":"en"}"#).expect("defaults");
         assert!(!loaded.phonebox_push);
         assert_eq!(loaded.phonebox_url(), "http://127.0.0.1:8765/");
         assert!(!loaded.phonebox_verbose_green);
         assert!(loaded.phonebox_verbose_yellow);
         assert!(loaded.phonebox_verbose_red);
+        assert!(loaded.tray_notifications);
+        assert!(loaded.tray_notify_failed);
+        assert!(loaded.tray_notify_fight);
         assert!(!loaded.display_ignored("DISPLAY\\GSM\\0002"));
         assert!(!loaded.run_at_startup);
         assert_eq!(loaded.tray_mode, TrayMode::Single);
@@ -797,6 +824,46 @@ mod tests {
         );
         assert_eq!(text(Lang::Cs, "Matches profile"), "Odpovídá profilu");
         assert_eq!(text(Lang::Cs, "Matches profile."), "Odpovídá profilu.");
+        assert_eq!(
+            text(Lang::Cs, "Calibration could not be loaded"),
+            "Kalibraci se nepodařilo nahrát"
+        );
+        assert_eq!(
+            text(Lang::Cs, "Unable to load color calibration for display {}."),
+            "Nelze nahrát kalibraci displeje {}."
+        );
+        assert_eq!(
+            text(Lang::Cs, "Calibration keeps changing"),
+            "Kalibrace se opakovaně mění"
+        );
+        assert_eq!(
+            text(
+                Lang::Cs,
+                "The calibration of {} was restored three times in one minute. Something else is probably repeatedly changing the calibration."
+            ),
+            "Kalibrace displeje {} byla nahrána třikrát za poslední minutu, něco jiného ji však opakovaně mění."
+        );
+        assert_eq!(
+            text(Lang::Cs, "This is a sample tray notification."),
+            "Toto je ukázkové oznámení."
+        );
+        assert_eq!(text(Lang::Cs, "Tray notifications"), "Systémová oznámení");
+        assert_eq!(
+            text(Lang::Cs, "Enable tray notifications"),
+            "Zapnout systémová oznámení"
+        );
+        assert_eq!(
+            text(Lang::Cs, "Notify when calibration cannot be loaded"),
+            "Upozornit, když kalibraci nelze nahrát"
+        );
+        assert_eq!(
+            text(Lang::Cs, "Notify when calibration keeps changing"),
+            "Upozornit, když se kalibrace opakovaně mění"
+        );
+        assert_eq!(
+            text(Lang::Cs, "Show sample notification"),
+            "Zobrazit ukázkové upozornění"
+        );
         assert!(
             Settings::first_run()
                 .exceptions
