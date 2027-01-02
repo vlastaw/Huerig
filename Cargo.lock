@@ -1489,6 +1489,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tray-icon",
+ "windows",
  "windows-sys 0.101.0",
 ]
 

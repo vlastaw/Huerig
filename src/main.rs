@@ -8,6 +8,7 @@ mod hover;
 mod icc;
 mod icons;
 mod locale;
+mod notify;
 mod phonebox;
 mod startup;
 mod ui;
@@ -50,6 +51,7 @@ fn main() {
     }
 
     enable_dpi_awareness();
+    notify::start();
     let mut runtime = Runtime::new();
     if runtime.settings_unreadable.is_none() {
         let _ = startup::sync_run_at_startup(runtime.settings.run_at_startup);
@@ -103,6 +105,7 @@ fn main() {
         }
         runtime.poll_tray();
         runtime.poll_menu(None);
+        runtime.poll_notify(None);
         runtime.tick_background();
         wait_for_messages(runtime.idle_wait_ms());
     }
@@ -159,6 +162,7 @@ struct Runtime {
     linear_applied: HashSet<String>,
     profile_stamps: HashMap<String, FileStamp>,
     watch_block: Option<String>,
+    ramp_alerts: watch::RampAlerts,
     settings: locale::Settings,
     settings_unreadable: Option<String>,
     settings_error: Option<String>,
@@ -177,6 +181,9 @@ struct Runtime {
     phonebox_verbose_green_draft: bool,
     phonebox_verbose_yellow_draft: bool,
     phonebox_verbose_red_draft: bool,
+    tray_notifications_draft: bool,
+    tray_notify_failed_draft: bool,
+    tray_notify_fight_draft: bool,
     phonebox: phonebox::Pusher,
     identify_until: Option<Instant>,
     fit_window: u8,
@@ -186,6 +193,11 @@ struct Runtime {
 }
 
 use ui::{BoundDisplay, Note};
+
+enum RampToast {
+    Failed,
+    Fight,
+}
 
 enum Job {
     Ramp {
@@ -244,6 +256,7 @@ impl Runtime {
             linear_applied: HashSet::new(),
             profile_stamps: HashMap::new(),
             watch_block: None,
+            ramp_alerts: watch::RampAlerts::default(),
             settings: loaded.settings,
             settings_unreadable: loaded.unreadable,
             settings_error: None,
@@ -262,6 +275,9 @@ impl Runtime {
             phonebox_verbose_green_draft: false,
             phonebox_verbose_yellow_draft: true,
             phonebox_verbose_red_draft: true,
+            tray_notifications_draft: true,
+            tray_notify_failed_draft: true,
+            tray_notify_fight_draft: true,
             phonebox: phonebox::Pusher::start(),
             identify_until: None,
             fit_window: 0,
@@ -288,10 +304,12 @@ impl Runtime {
                 _ => Vec::new(),
             };
             let mut errors = Vec::new();
-            self.restore_after_linear(&listed, watch::Order::Restore, &mut errors);
+            let mut wrote = 0usize;
+            self.restore_after_linear(&listed, watch::Order::Restore, &mut errors, &mut wrote);
         }
         self.phonebox
             .shutdown(self.settings.phonebox_push, &self.settings.phonebox_url());
+        notify::shutdown();
         self.trays.clear();
         std::process::exit(0);
     }
@@ -372,6 +390,19 @@ impl Runtime {
         until
             .saturating_duration_since(Instant::now())
             .min(fallback)
+    }
+
+    fn poll_notify(&mut self, ctx: Option<&egui::Context>) {
+        if !notify::poll_click() {
+            return;
+        }
+        if self.window_open || self.settings_only {
+            if let Some(ctx) = ctx {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        } else {
+            self.open_window = true;
+        }
     }
 
     fn tick_background(&mut self) {
@@ -999,7 +1030,7 @@ impl Runtime {
         }
     }
 
-    fn restore_one_visual(&mut self, key: &str) -> Result<(), String> {
+    fn restore_one_visual(&mut self, key: &str) -> Result<bool, String> {
         let Some(gdi) = self.gdi_for(key) else {
             return Err("the display changed, calibration was not written".to_string());
         };
@@ -1009,7 +1040,7 @@ impl Runtime {
         if self.hdr_blocks(key) {
             self.visual_tests.remove(key);
             self.visual_restore.remove(key);
-            return Ok(());
+            return Ok(false);
         }
         let Some(vcgt) = self.profile_for(key).map(|info| info.vcgt.clone()) else {
             return Err("The profile for this display is not loaded.".to_string());
@@ -1020,7 +1051,7 @@ impl Runtime {
                 self.remember_curve(&key, &gdi, &vcgt, &applied.verdict);
                 self.visual_tests.remove(key);
                 self.visual_restore.remove(key);
-                Ok(())
+                Ok(applied.write == displays::RampWrite::Written)
             }
             Err(error) => Err(error),
         }
@@ -1171,7 +1202,7 @@ impl Runtime {
                 {
                     self.visual_restore.insert(device_key.clone());
                     return match self.restore_one_visual(&device_key) {
-                        Ok(()) => note(&gdi, "", false),
+                        Ok(_) => note(&gdi, "", false),
                         Err(error) => note(&gdi, &error, true),
                     };
                 }
@@ -1376,9 +1407,12 @@ impl Runtime {
             self.refresh_associations();
             ramps_ready = true;
         }
-        if !ramps_ready {
+        let ramps_read = !ramps_ready;
+        if ramps_read {
             self.refresh_ramps_from(displays.clone());
         }
+        self.ramp_alerts
+            .retain_attached(displays.iter().map(|display| display.device_key.as_str()));
         if matches!(self.displays, Some(Err(_))) {
             let error = match self.displays.as_ref() {
                 Some(Err(error)) => error.clone(),
@@ -1398,12 +1432,13 @@ impl Runtime {
         let order = watch::order_of(&blocked);
         match order {
             watch::Order::Leave => {
-                self.restore_after_linear(&displays, order, &mut errors);
+                self.restore_after_linear(&displays, order, &mut errors, &mut wrote);
             }
             watch::Order::Restore => {
-                self.restore_after_linear(&displays, order, &mut errors);
+                self.restore_after_linear(&displays, order, &mut errors, &mut wrote);
                 for display in &displays {
                     if self.ignored(&display.device_key) {
+                        self.ramp_alerts.clear(&display.device_key);
                         continue;
                     }
                     if !usable_key(&displays, &display.device_key) {
@@ -1415,6 +1450,7 @@ impl Runtime {
                         continue;
                     }
                     if self.hdr_blocks(&display.device_key) {
+                        self.ramp_alerts.clear(&display.device_key);
                         self.visual_tests.remove(&display.device_key);
                         self.visual_restore.remove(&display.device_key);
                         continue;
@@ -1424,8 +1460,10 @@ impl Runtime {
                     }
                     if self.visual_restore.contains(&display.device_key) {
                         watched += 1;
-                        if let Err(message) = self.restore_one_visual(&display.device_key) {
-                            errors.push(message);
+                        match self.restore_one_visual(&display.device_key) {
+                            Ok(true) => wrote += 1,
+                            Ok(false) => {}
+                            Err(message) => errors.push(message),
                         }
                         continue;
                     }
@@ -1503,10 +1541,20 @@ impl Runtime {
                         Ok(applied) => {
                             if applied.write == displays::RampWrite::Written {
                                 wrote += 1;
+                                if self.ramp_alerts.repair_wrote(&key, Instant::now()) {
+                                    self.show_ramp_toast(display, RampToast::Fight);
+                                }
+                            } else {
+                                self.ramp_alerts.repair_held(&key, Instant::now());
                             }
                             self.remember_curve(&key, &gdi, &vcgt, &applied.verdict);
                         }
-                        Err(message) => errors.push(message),
+                        Err(message) => {
+                            if self.ramp_alerts.repair_failed(&key) {
+                                self.show_ramp_toast(display, RampToast::Failed);
+                            }
+                            errors.push(message);
+                        }
                     }
                 }
             }
@@ -1533,7 +1581,10 @@ impl Runtime {
                 }
             }
         }
-        self.refresh_ramps_from(displays);
+        if !ramps_read || wrote > 0 || !errors.is_empty() || !matches!(order, watch::Order::Restore)
+        {
+            self.refresh_ramps_from(displays);
+        }
         if self.all_displays_ignored() {
             self.watch = watch::Status {
                 text: "All displays are ignored. Huerig is not checking the calibration."
@@ -1558,6 +1609,60 @@ impl Runtime {
             error.as_deref(),
             self.display_results(),
         );
+    }
+
+    fn show_ramp_toast(&self, display: &displays::ListedDisplay, kind: RampToast) {
+        if !self.settings.tray_notifications {
+            return;
+        }
+        let allowed = match kind {
+            RampToast::Failed => self.settings.tray_notify_failed,
+            RampToast::Fight => self.settings.tray_notify_fight,
+        };
+        if !allowed {
+            return;
+        }
+        let lang = self.settings.lang();
+        let name = self
+            .settings
+            .names
+            .get(&display.device_key)
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .unwrap_or_else(|| display.name.clone());
+        let (title, template, tag, notice_kind) = match kind {
+            RampToast::Failed => (
+                locale::text(lang, "Calibration could not be loaded"),
+                locale::text(lang, "Unable to load color calibration for display {}."),
+                toast_tag("fail", &display.device_key),
+                notify::Kind::Error,
+            ),
+            RampToast::Fight => (
+                locale::text(lang, "Calibration keeps changing"),
+                locale::text(
+                    lang,
+                    "The calibration of {} was restored three times in one minute. Something else is probably repeatedly changing the calibration.",
+                ),
+                toast_tag("fight", &display.device_key),
+                notify::Kind::Warn,
+            ),
+        };
+        notify::show(notify::Notice {
+            title: title.to_string(),
+            body: template.replacen("{}", &name, 1),
+            tag: Some(tag),
+            kind: notice_kind,
+        });
+    }
+
+    fn show_sample_toast(&self) {
+        let lang = self.settings.lang();
+        notify::show(notify::Notice {
+            title: "Huerig".to_string(),
+            body: locale::text(lang, "This is a sample tray notification.").to_string(),
+            tag: Some("sample".to_string()),
+            kind: notify::Kind::Info,
+        });
     }
 
     fn push_phonebox(&mut self) {
@@ -1655,6 +1760,7 @@ impl Runtime {
         displays: &[displays::ListedDisplay],
         order: watch::Order,
         errors: &mut Vec<String>,
+        wrote: &mut usize,
     ) {
         let keys: Vec<String> = self.linear_applied.iter().cloned().collect();
         for key in keys {
@@ -1674,17 +1780,30 @@ impl Runtime {
             {
                 match displays::apply_ramp_kept(&display.gdi_device, &vcgt, false) {
                     Ok(applied) => {
+                        if applied.write == displays::RampWrite::Written {
+                            *wrote += 1;
+                        }
                         self.remember_curve(&key, &display.gdi_device, &vcgt, &applied.verdict);
                         self.linear_backup.remove(&key);
                         self.linear_applied.remove(&key);
+                        self.ramp_alerts.repair_held(&key, Instant::now());
                     }
-                    Err(error) => errors.push(error),
+                    Err(error) => {
+                        if self.ramp_alerts.repair_failed(&key) {
+                            self.show_ramp_toast(display, RampToast::Failed);
+                        }
+                        errors.push(error);
+                    }
                 }
             } else if let Some(ramp) = self.linear_backup.get(&key).copied() {
                 match displays::apply_saved_ramp(&display.gdi_device, &ramp) {
-                    Ok(_) => {
+                    Ok(write) => {
+                        if write == displays::RampWrite::Written {
+                            *wrote += 1;
+                        }
                         self.linear_backup.remove(&key);
                         self.linear_applied.remove(&key);
+                        self.ramp_alerts.repair_held(&key, Instant::now());
                     }
                     Err(error) => errors.push(error),
                 }
@@ -1699,8 +1818,10 @@ impl Runtime {
                     continue;
                 }
                 if self.visual_tests.contains_key(&key) || self.visual_restore.contains(&key) {
-                    if let Err(error) = self.restore_one_visual(&key) {
-                        errors.push(error);
+                    match self.restore_one_visual(&key) {
+                        Ok(true) => *wrote += 1,
+                        Ok(false) => {}
+                        Err(error) => errors.push(error),
                     }
                 }
             }
@@ -2009,6 +2130,9 @@ impl Runtime {
         self.phonebox_verbose_green_draft = self.settings.phonebox_verbose_green;
         self.phonebox_verbose_yellow_draft = self.settings.phonebox_verbose_yellow;
         self.phonebox_verbose_red_draft = self.settings.phonebox_verbose_red;
+        self.tray_notifications_draft = self.settings.tray_notifications;
+        self.tray_notify_failed_draft = self.settings.tray_notify_failed;
+        self.tray_notify_fight_draft = self.settings.tray_notify_fight;
         self.name_drafts.clear();
         let Some(Ok(displays)) = self.displays.as_ref() else {
             return;
@@ -2037,6 +2161,9 @@ impl Runtime {
         next.phonebox_verbose_green = self.phonebox_verbose_green_draft;
         next.phonebox_verbose_yellow = self.phonebox_verbose_yellow_draft;
         next.phonebox_verbose_red = self.phonebox_verbose_red_draft;
+        next.tray_notifications = self.tray_notifications_draft;
+        next.tray_notify_failed = self.tray_notify_failed_draft;
+        next.tray_notify_fight = self.tray_notify_fight_draft;
         for (key, draft) in &self.name_drafts {
             let name = draft.trim();
             if name.is_empty() {
@@ -2131,6 +2258,7 @@ impl eframe::App for WindowApp<'_> {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.runtime.poll_tray();
         self.runtime.poll_menu(Some(ctx));
+        self.runtime.poll_notify(Some(ctx));
         if hover::is_fading() {
             hover::tick_fade();
         }
@@ -2181,6 +2309,9 @@ impl eframe::App for WindowApp<'_> {
                 phonebox_verbose_green_draft: &mut self.runtime.phonebox_verbose_green_draft,
                 phonebox_verbose_yellow_draft: &mut self.runtime.phonebox_verbose_yellow_draft,
                 phonebox_verbose_red_draft: &mut self.runtime.phonebox_verbose_red_draft,
+                tray_notifications_draft: &mut self.runtime.tray_notifications_draft,
+                tray_notify_failed_draft: &mut self.runtime.tray_notify_failed_draft,
+                tray_notify_fight_draft: &mut self.runtime.tray_notify_fight_draft,
                 identify,
                 ignored: &self.runtime.settings.ignored,
                 profiles: &self.runtime.settings.profiles,
@@ -2252,6 +2383,9 @@ impl eframe::App for WindowApp<'_> {
                     locale::exceptions_text(&watch::add_missing_defaults(&lines));
                 ui.ctx().request_repaint();
             }
+            Some(crate::ui::WindowAction::SampleNotification) => {
+                self.runtime.show_sample_toast();
+            }
             Some(crate::ui::WindowAction::Identify) => {
                 self.runtime.identify_until = Some(Instant::now() + Duration::from_secs(7));
                 ui.ctx().request_repaint();
@@ -2278,6 +2412,7 @@ impl eframe::App for SettingsApp<'_> {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.runtime.poll_tray();
         self.runtime.poll_menu(Some(ctx));
+        self.runtime.poll_notify(Some(ctx));
         if hover::is_fading() {
             hover::tick_fade();
         }
@@ -2321,6 +2456,9 @@ impl eframe::App for SettingsApp<'_> {
                 phonebox_verbose_green_draft: &mut self.runtime.phonebox_verbose_green_draft,
                 phonebox_verbose_yellow_draft: &mut self.runtime.phonebox_verbose_yellow_draft,
                 phonebox_verbose_red_draft: &mut self.runtime.phonebox_verbose_red_draft,
+                tray_notifications_draft: &mut self.runtime.tray_notifications_draft,
+                tray_notify_failed_draft: &mut self.runtime.tray_notify_failed_draft,
+                tray_notify_fight_draft: &mut self.runtime.tray_notify_fight_draft,
                 identify: self
                     .runtime
                     .identify_until
@@ -2346,6 +2484,9 @@ impl eframe::App for SettingsApp<'_> {
                 self.runtime.exceptions_draft =
                     locale::exceptions_text(&watch::add_missing_defaults(&lines));
                 ui.ctx().request_repaint();
+            }
+            Some(crate::ui::WindowAction::SampleNotification) => {
+                self.runtime.show_sample_toast();
             }
             Some(crate::ui::WindowAction::DismissIdentify) => {
                 self.runtime.identify_until = None;
@@ -2423,6 +2564,7 @@ impl eframe::App for IdentifyApp<'_> {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.runtime.poll_tray();
         self.runtime.poll_menu(Some(ctx));
+        self.runtime.poll_notify(Some(ctx));
         if hover::is_fading() {
             hover::tick_fade();
         }
@@ -2886,6 +3028,15 @@ fn pump_messages() -> bool {
     }
 }
 
+fn toast_tag(prefix: &str, key: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{prefix}-{hash:016x}")
+}
+
 fn wait_for_messages(timeout_ms: u32) {
     unsafe {
         MsgWaitForMultipleObjectsEx(0, ptr::null(), timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -2936,6 +3087,25 @@ mod tests {
             listed("DISPLAY\\GSM\\1", r"\\.\DISPLAY2"),
         ];
         assert!(!usable_key(&dup, "DISPLAY\\GSM\\1"));
+    }
+
+    #[test]
+    fn toast_tags_stay_short_and_differ_for_long_keys() {
+        let first = toast_tag(
+            "fail",
+            r"\Registry\Machine\System\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0001",
+        );
+        let second = toast_tag(
+            "fail",
+            r"\Registry\Machine\System\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0002",
+        );
+        assert_ne!(first, second);
+        assert!(first.len() <= 64);
+        assert!(second.len() <= 64);
+        assert_eq!(
+            toast_tag("fight", "DISPLAY\\GSM\\1"),
+            toast_tag("fight", "DISPLAY\\GSM\\1")
+        );
     }
 
     #[test]

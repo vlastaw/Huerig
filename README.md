@@ -2,7 +2,7 @@
 
 Huerig is a small Windows tray utility for people who already have ICC display profiles. It keeps the chosen profile assigned in Windows, loads the calibration curve from that profile into the display, and checks that the curve stays in place.
 
-It does not measure a monitor, and it does not replace a calibration tool. It is a portable `huerig.exe`. It does not install itself, does not need administrator rights, and does not change the rest of the system.
+It does not measure a monitor, and it does not replace a calibration tool. It is a portable `huerig.exe`. It does not need administrator rights. On start it writes a Start Menu shortcut and a per-user AppUserModelID so Windows can show notifications.
 
 ![Huerig main window](docs/images/main-window.png)
 
@@ -31,7 +31,7 @@ The pictures in this README are interface snapshots from the test suite, not mea
 
 Windows builds are on the [Releases](https://github.com/vlastaw/Huerig/releases) page. Download `huerig.exe` and run it. The first start stays in the tray. Open the window from the tray menu.
 
-Settings live in `%APPDATA%\Huerig\settings.json`.
+Settings live in `%APPDATA%\Huerig\settings.json`. The same folder holds `icon.png` for those notifications. The Start Menu shortcut is `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Huerig.lnk`.
 
 ## Contributions
 

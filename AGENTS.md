@@ -47,13 +47,14 @@ Unit tests live in `src/` modules. Picture tests use `egui_kittest` and compare 
 - `src/ui.rs`: window and settings drawing, picture tests
 - `src/locale.rs`: English default, optional Czech, `%APPDATA%\Huerig\settings.json`
 - `src/displays.rs`: monitors, gamma ramp, visual-test ramps
-- `src/watch.rs`: ramp watch and process exceptions. The interval is `watch_seconds` in settings, default 5
+- `src/watch.rs`: ramp watch and process exceptions. The interval is `watch_seconds` in settings, default 5. A toast is sent once when a rewrite still does not match, and once when the ramp is restored three times in one minute
 - `src/wcs.rs`: short `--wcs-default` / `--wcs-query` / `--wcs-assign` process
 - `src/choice.rs`: saved profile versus the Windows assignment
 - `src/icc.rs`: selective ICC read; `HUERIG_TEST_PROFILE` is an optional test-only ICC path
 - `src/icons.rs`: tray and window pictures from `assets/`, recoloured in memory
 - `src/hover.rs`: tray hover window with display facts and coloured calibration status
 - `src/phonebox.rs`: PhoneBox client. Posts the watched-display list to `phonebox_url`. Failures are logged and ignored. Verbose second lines follow the green, yellow and red Settings checkboxes
+- `src/notify.rs`: Windows toast worker. Registers AppUserModelID, a Start Menu shortcut, and `%APPDATA%\Huerig\icon.png`. The large toast picture follows the notice kind: green check, amber warning, or red cross. `notify::show` can be called from anywhere. Failures are logged and ignored
 - `src/startup.rs`: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Huerig`
 - `assets/`: `icon.png`, `icon_tray.png`
 - `vendor/egui_phosphor_icons`: Phosphor icons built against egui 0.38
@@ -66,7 +67,7 @@ Unit tests live in `src/` modules. Picture tests use `egui_kittest` and compare 
 - eframe 0.38, glow only. `App` uses `logic` and `ui`. `CentralPanel::show` takes `&mut Ui`.
 - Window strings go through `locale`. English is the default; Czech is optional.
 - Each display has its own working profile, keyed by device key. The Windows assignment is the default. A saved choice does not assign by itself.
-- `settings.json` fields: `language`, `names`, `exceptions`, `profiles`, `run_at_startup`, `tray_mode`, `tray_icons`, `watch_seconds`, `ignored`, `phonebox_push`, `phonebox_url`, `phonebox_verbose_green`, `phonebox_verbose_yellow`, `phonebox_verbose_red`.
+- `settings.json` fields: `language`, `names`, `exceptions`, `profiles`, `run_at_startup`, `tray_mode`, `tray_icons`, `watch_seconds`, `ignored`, `phonebox_push`, `phonebox_url`, `phonebox_verbose_green`, `phonebox_verbose_yellow`, `phonebox_verbose_red`, `tray_notifications`, `tray_notify_failed`, `tray_notify_fight`.
 - Do not read or migrate old `displays.txt`, `exceptions.txt`, or `settings.txt`.
 - ICC files are not reserialized. The parser reads `desc`, table `vcgt`, and profile ID.
 <!-- agents-md:end id=conventions -->
