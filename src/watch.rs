@@ -108,8 +108,15 @@ impl RampAlerts {
     /// Record a successful rewrite. True on the third rewrite inside one minute.
     pub fn repair_wrote(&mut self, key: &str, now: Instant) -> bool {
         self.failed.remove(key);
+        let window_expired = {
+            let times = self.repairs.entry(key.to_string()).or_default();
+            prune(times, now);
+            times.is_empty()
+        };
+        if window_expired {
+            self.fight.remove(key);
+        }
         let times = self.repairs.entry(key.to_string()).or_default();
-        prune(times, now);
         times.push_back(now);
         if times.len() < FIGHT_COUNT || self.fight.contains(key) {
             return false;
@@ -686,6 +693,19 @@ mod tests {
         assert!(!alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(81)));
         assert!(!alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(86)));
         assert!(alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(91)));
+    }
+
+    #[test]
+    fn an_expired_fight_window_allows_the_toast_again_without_a_held_check() {
+        let mut alerts = RampAlerts::default();
+        let start = Instant::now();
+        assert!(!alerts.repair_wrote("DISPLAY\\A", start));
+        assert!(!alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(5)));
+        assert!(alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(10)));
+        alerts.repair_held("DISPLAY\\A", start + Duration::from_secs(69));
+        assert!(!alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(74)));
+        assert!(!alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(79)));
+        assert!(alerts.repair_wrote("DISPLAY\\A", start + Duration::from_secs(84)));
     }
 
     #[test]

@@ -304,7 +304,8 @@ impl Runtime {
                 _ => Vec::new(),
             };
             let mut errors = Vec::new();
-            self.restore_after_linear(&listed, watch::Order::Restore, &mut errors);
+            let mut wrote = 0usize;
+            self.restore_after_linear(&listed, watch::Order::Restore, &mut errors, &mut wrote);
         }
         self.phonebox
             .shutdown(self.settings.phonebox_push, &self.settings.phonebox_url());
@@ -1029,7 +1030,7 @@ impl Runtime {
         }
     }
 
-    fn restore_one_visual(&mut self, key: &str) -> Result<(), String> {
+    fn restore_one_visual(&mut self, key: &str) -> Result<bool, String> {
         let Some(gdi) = self.gdi_for(key) else {
             return Err("the display changed, calibration was not written".to_string());
         };
@@ -1039,7 +1040,7 @@ impl Runtime {
         if self.hdr_blocks(key) {
             self.visual_tests.remove(key);
             self.visual_restore.remove(key);
-            return Ok(());
+            return Ok(false);
         }
         let Some(vcgt) = self.profile_for(key).map(|info| info.vcgt.clone()) else {
             return Err("The profile for this display is not loaded.".to_string());
@@ -1050,7 +1051,7 @@ impl Runtime {
                 self.remember_curve(&key, &gdi, &vcgt, &applied.verdict);
                 self.visual_tests.remove(key);
                 self.visual_restore.remove(key);
-                Ok(())
+                Ok(applied.write == displays::RampWrite::Written)
             }
             Err(error) => Err(error),
         }
@@ -1201,7 +1202,7 @@ impl Runtime {
                 {
                     self.visual_restore.insert(device_key.clone());
                     return match self.restore_one_visual(&device_key) {
-                        Ok(()) => note(&gdi, "", false),
+                        Ok(_) => note(&gdi, "", false),
                         Err(error) => note(&gdi, &error, true),
                     };
                 }
@@ -1431,10 +1432,10 @@ impl Runtime {
         let order = watch::order_of(&blocked);
         match order {
             watch::Order::Leave => {
-                self.restore_after_linear(&displays, order, &mut errors);
+                self.restore_after_linear(&displays, order, &mut errors, &mut wrote);
             }
             watch::Order::Restore => {
-                self.restore_after_linear(&displays, order, &mut errors);
+                self.restore_after_linear(&displays, order, &mut errors, &mut wrote);
                 for display in &displays {
                     if self.ignored(&display.device_key) {
                         self.ramp_alerts.clear(&display.device_key);
@@ -1459,8 +1460,10 @@ impl Runtime {
                     }
                     if self.visual_restore.contains(&display.device_key) {
                         watched += 1;
-                        if let Err(message) = self.restore_one_visual(&display.device_key) {
-                            errors.push(message);
+                        match self.restore_one_visual(&display.device_key) {
+                            Ok(true) => wrote += 1,
+                            Ok(false) => {}
+                            Err(message) => errors.push(message),
                         }
                         continue;
                     }
@@ -1757,6 +1760,7 @@ impl Runtime {
         displays: &[displays::ListedDisplay],
         order: watch::Order,
         errors: &mut Vec<String>,
+        wrote: &mut usize,
     ) {
         let keys: Vec<String> = self.linear_applied.iter().cloned().collect();
         for key in keys {
@@ -1776,9 +1780,13 @@ impl Runtime {
             {
                 match displays::apply_ramp_kept(&display.gdi_device, &vcgt, false) {
                     Ok(applied) => {
+                        if applied.write == displays::RampWrite::Written {
+                            *wrote += 1;
+                        }
                         self.remember_curve(&key, &display.gdi_device, &vcgt, &applied.verdict);
                         self.linear_backup.remove(&key);
                         self.linear_applied.remove(&key);
+                        self.ramp_alerts.repair_held(&key, Instant::now());
                     }
                     Err(error) => {
                         if self.ramp_alerts.repair_failed(&key) {
@@ -1789,9 +1797,13 @@ impl Runtime {
                 }
             } else if let Some(ramp) = self.linear_backup.get(&key).copied() {
                 match displays::apply_saved_ramp(&display.gdi_device, &ramp) {
-                    Ok(_) => {
+                    Ok(write) => {
+                        if write == displays::RampWrite::Written {
+                            *wrote += 1;
+                        }
                         self.linear_backup.remove(&key);
                         self.linear_applied.remove(&key);
+                        self.ramp_alerts.repair_held(&key, Instant::now());
                     }
                     Err(error) => errors.push(error),
                 }
@@ -1806,8 +1818,10 @@ impl Runtime {
                     continue;
                 }
                 if self.visual_tests.contains_key(&key) || self.visual_restore.contains(&key) {
-                    if let Err(error) = self.restore_one_visual(&key) {
-                        errors.push(error);
+                    match self.restore_one_visual(&key) {
+                        Ok(true) => *wrote += 1,
+                        Ok(false) => {}
+                        Err(error) => errors.push(error),
                     }
                 }
             }

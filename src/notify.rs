@@ -146,7 +146,11 @@ pub fn shutdown() {
     let Some(hub) = HUB.get() else {
         return;
     };
-    let _ = hub.jobs.send(Job::Stop);
+    match hub.jobs.try_send(Job::Stop) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => eprintln!("Notify queue is full"),
+        Err(TrySendError::Disconnected(_)) => eprintln!("Notify worker is not running"),
+    }
     let Ok(mut worker) = hub.worker.lock() else {
         return;
     };
